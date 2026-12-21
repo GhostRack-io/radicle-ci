@@ -7,7 +7,7 @@ license = "Apache-2.0"
 repository.workspace = true
 rust-version.workspace = true
 homepage = "https://docs.ghostrack.io/using/radicle-ci/"
-include = ["Cargo.toml", "README.md", "src/main.rs", "ghostrack-ci-adapter"]
+include = ["Cargo.toml", "README.md", "src/main.rs", "ghostrack-ci-adapter", "LICENSE-APACHE"]
 
 [dev-dependencies]
 serde_json.workspace = true
