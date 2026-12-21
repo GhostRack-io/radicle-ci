@@ -735,8 +735,18 @@ mod tests {
                 .await
                 .is_err()
         );
-        let example: Config = toml::from_str(include_str!("../ci-source.toml.example"))?;
-        assert!(example.node.is_some() && example.node_file.is_none());
+        let example = include_str!("../ci-source.toml.example");
+        let parsed: Config = toml::from_str(example)?;
+        assert!(parsed.node.is_some() && parsed.node_file.is_none());
+        // The store refuses any file in its root, so the commented
+        // alternative points outside it.
+        let with_file: Config = toml::from_str(
+            &example
+                .replace("\nnode = ", "\n# node = ")
+                .replace("# node_file = ", "node_file = "),
+        )?;
+        let node_file = with_file.node_file.expect("node_file in the example");
+        assert!(with_file.node.is_none() && !node_file.starts_with(&with_file.root));
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 # The UUID the operator's registration names. Or node_file: a file that
-# holds it.
+# holds it, outside root (the store takes only its own directories there).
 node = "00000000-0000-0000-0000-000000000000"
-# node_file = "/var/lib/ghostrack-ci-source/node-id"
+# node_file = "/etc/ghostrack/ci-source-node-id"
 # Restrict this guest port to the proxy which terminates HTTPS.
 listen = "0.0.0.0:8780"
 control = "/run/ghostrack-ci-source/control.sock"
