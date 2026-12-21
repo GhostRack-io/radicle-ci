@@ -1,0 +1,25 @@
+[package]
+name = "ghostrack-ci-node-wire"
+version = "0.1.0"
+description = "What the GhostRack CI app and its Radicle CI node exchange, and the node's layout"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bs58.workspace = true
+chrono.workspace = true
+ghostrack-client-api.workspace = true
+ghostrack-source-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

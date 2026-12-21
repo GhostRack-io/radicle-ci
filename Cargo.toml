@@ -1,0 +1,43 @@
+[workspace]
+members = ["adapter", "crates/ci-source-node", "crates/node-wire"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/GhostRack-io/radicle-ci"
+rust-version = "1.97"
+
+[workspace.dependencies]
+anyhow = "1.0.102"
+axum = "0.8.9"
+bs58 = "0.5.1"
+chrono = { version = "0.4.44", features = ["serde"] }
+clap = { version = "4.5.60", features = ["derive"] }
+ed25519-dalek = "2.2.0"
+# The CLI's shared API types, for its flake reference checks.
+ghostrack-client-api = { git = "https://github.com/GhostRack-io/ghost-cli", rev = "36fe4b80d1b5ae4e249826ccc77c8c3eb9460eca" }
+ghostrack-ci-node-wire = { path = "crates/node-wire" }
+ghostrack-node-listener = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "e94e0cc2051ba99ecd8b687d1831f7de973746cc" }
+ghostrack-source-store = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "e94e0cc2051ba99ecd8b687d1831f7de973746cc" }
+nix = { version = "0.30.1", features = ["process", "signal"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.10.9"
+tempfile = "3.27.0"
+tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+toml = "0.9.8"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+uuid = { version = "1.24.1", features = ["serde", "v7"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+needless_raw_string_hashes = "allow"
+too_many_lines = "allow"

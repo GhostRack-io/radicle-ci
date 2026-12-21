@@ -1,0 +1,70 @@
+#!/bin/sh
+# GhostRack Radicle CI adapter: spools the broker's request for the GhostRack
+# CI app and answers with the app's result.
+spool=${GHOSTRACK_CI_SPOOL:-/var/lib/ghostrack-ci}
+timeout=${GHOSTRACK_CI_TIMEOUT:-52200}
+poll=${GHOSTRACK_CI_POLL:-2}
+request_bytes=${GHOSTRACK_CI_REQUEST_BYTES:-1048576}
+public_runs=${GHOSTRACK_CI_PUBLIC_RUNS:-https://ci.radicle.ghostrack.io/runs}
+account_runs=${GHOSTRACK_CI_ACCOUNT_RUNS:-https://ghostrack.io/apps/radicle_ci/runs}
+failure='{"response":"finished","result":"failure"}'
+success='{"response":"finished","result":"success"}'
+umask 077
+id=$(cat /proc/sys/kernel/random/uuid) || id=
+request="$spool/requests/$id.json"
+result="$spool/results/$id.json"
+line=$(head -n 1 | head -c "$request_bytes")
+case ${GHOSTRACK_CI_AUTOMATION:-0} in
+    heads|tags|1)
+        line=$(printf '%s' "$line" | jq -c --arg kind "$GHOSTRACK_CI_AUTOMATION" 'select(.event_type == "push")
+            | {request,event_type,branch,after,pusher,repository: (.repository | {id,default_branch,private}),ghost_automation_source:(if $kind == "1" then true else $kind end)}') || line=
+        ;;
+esac
+# The run's page, for the job on Radicle: the public one when the request
+# says its repository is public, else the account's.
+public=$(printf '%s' "$line" | jq -r 'if .repository.private == false then "public" else "" end' 2>/dev/null) || public=
+case $public in
+    public) info_url="$public_runs/${id:-none}" ;;
+    *) info_url="$account_runs/${id:-none}" ;;
+esac
+printf '{"response":"triggered","run_id":{"id":"%s"},"info_url":"%s"}
+' "${id:-none}" "$info_url"
+if [ -z "$id" ] || ! printf '%s
+' "$line" >"$request.tmp" || ! mv -f "$request.tmp" "$request"; then
+    rm -f "$request.tmp"
+    printf '%s
+' "$failure"
+    exit 0
+fi
+# Seconds since boot by the kernel's clock, read without a fork; 0 when
+# it cannot be read.
+clock() {
+    now=0
+    read -r now rest 2>/dev/null </proc/uptime || now=0
+    now=${now%%.*}
+    case $now in ''|*[!0-9]*) now=0 ;; esac
+}
+answer=$failure
+clock
+start=$now
+waited=0
+while [ "$waited" -lt "$timeout" ]; do
+    if [ -f "$result" ]; then
+        found=$(head -n 1 "$result")
+        if [ "$found" = "$success" ]; then
+            answer=$success
+        fi
+        break
+    fi
+    sleep "$poll"
+    clock
+    if [ "$start" -gt 0 ] && [ "$now" -ge "$start" ]; then
+        waited=$((now - start))
+    else
+        waited=$((waited + poll))
+    fi
+done
+printf '%s
+' "$answer"
+rm -f "$request" "$result"
+exit 0

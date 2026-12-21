@@ -1,0 +1,16 @@
+# The UUID the operator's registration names. Or node_file: a file that
+# holds it.
+node = "00000000-0000-0000-0000-000000000000"
+# node_file = "/var/lib/ghostrack-ci-source/node-id"
+# Restrict this guest port to the proxy which terminates HTTPS.
+listen = "0.0.0.0:8780"
+control = "/run/ghostrack-ci-source/control.sock"
+root = "/var/lib/ghostrack-ci-source"
+storage = "/home/radicle/.radicle/storage"
+# The app replaces this file atomically with one or two public keys.
+read_keys = ["/etc/ghostrack/ci-source-read.pub"]
+# Storage reserved for sources on this instance.
+bytes = 10737418240
+entries = 64
+workers = 2
+readers = 16

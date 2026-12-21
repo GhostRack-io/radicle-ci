@@ -1,0 +1,17 @@
+[package]
+name = "ghostrack-ci-adapter"
+version = "0.1.0"
+description = "Radicle CI broker adapter for the GhostRack CI app"
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://docs.ghostrack.io/using/radicle-ci/"
+include = ["Cargo.toml", "README.md", "src/main.rs", "ghostrack-ci-adapter"]
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,34 @@
+[package]
+name = "ghostrack-ci-source-node"
+version = "0.1.0"
+description = "The Radicle CI node's source service for the GhostRack CI app"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+ghostrack-ci-node-wire.workspace = true
+ghostrack-client-api.workspace = true
+ghostrack-node-listener.workspace = true
+ghostrack-source-store.workspace = true
+nix.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

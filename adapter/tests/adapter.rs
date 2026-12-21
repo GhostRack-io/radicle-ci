@@ -1,0 +1,242 @@
+//! The adapter script under `sh`, from its source file, with a spool of its
+//! own.
+use std::{
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const SUCCESS: &str = r#"{"response":"finished","result":"success"}"#;
+const FAILURE: &str = r#"{"response":"finished","result":"failure"}"#;
+
+fn script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("ghostrack-ci-adapter")
+}
+
+fn spool() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for directory in ["requests", "results", "bin"] {
+        std::fs::create_dir(root.path().join(directory)).unwrap();
+    }
+    root
+}
+
+fn adapter(root: &Path, timeout: &str) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .arg(script())
+        .env("GHOSTRACK_CI_SPOOL", root)
+        .env("GHOSTRACK_CI_TIMEOUT", timeout)
+        .env("GHOSTRACK_CI_POLL", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    command
+}
+
+fn requested(root: &Path) -> String {
+    for _ in 0..100 {
+        let found = std::fs::read_dir(root.join("requests"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .find(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+            });
+        if let Some(name) = found {
+            return name.trim_end_matches(".json").to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the request is not spooled");
+}
+
+/// `triggered`, the spooled request, then the result's line, and exit 0;
+/// with no result in time, `failure`.
+#[test]
+fn the_adapter_answers_triggered_then_its_result_and_exits_0() {
+    let root = spool();
+    let run = |timeout: &str, answer: Option<&str>| {
+        let mut child = adapter(root.path(), timeout).spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"request\":\"trigger\",\"version\":1}\n")
+            .unwrap();
+        let id = requested(root.path());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(format!("requests/{id}.json"))).unwrap(),
+            "{\"request\":\"trigger\",\"version\":1}\n"
+        );
+        if let Some(answer) = answer {
+            std::fs::write(
+                root.path().join(format!("results/{id}.json")),
+                format!("{answer}\n"),
+            )
+            .unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        // This request names no repository: the account's page.
+        assert_eq!(
+            lines[0],
+            format!(
+                "{{\"response\":\"triggered\",\"run_id\":{{\"id\":\"{id}\"}},\"info_url\":\"https://ghostrack.io/apps/radicle_ci/runs/{id}\"}}"
+            )
+        );
+        // Both files are gone.
+        assert!(!root.path().join(format!("requests/{id}.json")).exists());
+        assert!(!root.path().join(format!("results/{id}.json")).exists());
+        lines[1].to_owned()
+    };
+    assert_eq!(run("30", Some(SUCCESS)), SUCCESS);
+    assert_eq!(run("30", Some(FAILURE)), FAILURE);
+    // Anything else the file says is a failure.
+    assert_eq!(
+        run(
+            "30",
+            Some(r#"{"response":"finished","result":"success","x":1}"#)
+        ),
+        FAILURE
+    );
+    // No result in time: failure.
+    assert_eq!(run("1", None), FAILURE);
+}
+
+/// The wait is the kernel clock's, not its sleeps': a sleep that runs three
+/// times longer than asked does not stretch it.
+#[test]
+fn the_adapter_times_out_by_the_clock_not_by_its_sleeps() {
+    let root = spool();
+    // `sleep N` that sleeps 3 N seconds.
+    let slow = root.path().join("bin/sleep");
+    std::fs::write(
+        &slow,
+        "#!/bin/sh\nPATH=/usr/bin:/bin\nexport PATH\nexec sleep $(($1 * 3))\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let started = Instant::now();
+    let mut child = adapter(root.path(), "3")
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+        )
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"request\":\"trigger\",\"version\":1}\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let elapsed = started.elapsed();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().last(), Some(FAILURE));
+    // By its sleeps it would wait 3 sleeps of 3 s: 9 s.
+    assert!(elapsed < Duration::from_secs(7), "{elapsed:?}");
+}
+
+/// The `triggered` line links the run's page for the job on Radicle: the
+/// public page when the request says its repository is public, the account's
+/// page for a private one and for a request it cannot read. (Needs `jq`.)
+#[test]
+fn the_adapter_links_the_public_page_only_for_a_public_repository() {
+    let root = spool();
+    let first_line = |request: &str, bases: Option<(&str, &str)>| {
+        let mut command = adapter(root.path(), "1");
+        if let Some((public, account)) = bases {
+            command
+                .env("GHOSTRACK_CI_PUBLIC_RUNS", public)
+                .env("GHOSTRACK_CI_ACCOUNT_RUNS", account);
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{request}\n").as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let line = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["response"], "triggered");
+        let id = value["run_id"]["id"].as_str().unwrap().to_owned();
+        (id, value["info_url"].as_str().unwrap().to_owned())
+    };
+    for (request, public) in [
+        (
+            r#"{"request":"trigger","repository":{"private":false}}"#,
+            true,
+        ),
+        (
+            r#"{"request":"trigger","repository":{"private":true}}"#,
+            false,
+        ),
+        (r#"{"request":"trigger","repository":{}}"#, false),
+        (
+            r#"{"request":"trigger","repository":{"private":"false"}}"#,
+            false,
+        ),
+        ("not json", false),
+    ] {
+        let (id, info_url) = first_line(request, None);
+        let expected = if public {
+            format!("https://ci.radicle.ghostrack.io/runs/{id}")
+        } else {
+            format!("https://ghostrack.io/apps/radicle_ci/runs/{id}")
+        };
+        assert_eq!(info_url, expected, "{request}");
+    }
+    // The broker's configuration can move both pages.
+    let bases = Some(("https://ci.example.test/runs", "https://example.test/runs"));
+    let (id, info_url) = first_line(
+        r#"{"request":"trigger","repository":{"private":false}}"#,
+        bases,
+    );
+    assert_eq!(info_url, format!("https://ci.example.test/runs/{id}"));
+    let (id, info_url) = first_line("not json", bases);
+    assert_eq!(info_url, format!("https://example.test/runs/{id}"));
+}
+
+/// A request line longer than the limit is cut to it.
+#[test]
+fn the_adapter_keeps_at_most_the_request_limit() {
+    let root = spool();
+    let mut child = adapter(root.path(), "30")
+        .env("GHOSTRACK_CI_REQUEST_BYTES", "8")
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"0123456789abcdef\n")
+        .unwrap();
+    let id = requested(root.path());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join(format!("requests/{id}.json"))).unwrap(),
+        "01234567\n"
+    );
+    std::fs::write(
+        root.path().join(format!("results/{id}.json")),
+        format!("{SUCCESS}\n"),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+}

@@ -1,0 +1,200 @@
+# The Radicle CI node the GhostRack CI app drives: radicle-node, two CI
+# brokers (one for free and one for paid repositories) with the GhostRack
+# adapter, and the source service.
+#
+# radicle-node, radicle-ci-broker and radicle-artifact come from the caller's
+# pkgs, so the caller decides their versions and patches.
+#
+# The app writes everything secret or per node at runtime, over its pinned
+# link to the node:
+#   /home/radicle/.radicle/keys/radicle      the node's key
+#   /home/radicle/.radicle/config.json       the node's config
+#   /home/radicle/ci.yaml, ci-paid.yaml      the brokers' configs
+#   /var/lib/ghostrack-ci-source/node-id     the node's registered UUID
+#   /var/lib/ghostrack-ci-source/read-keys   the source read keys
+# A unit whose files are missing stays inactive, and the app starts it once
+# they are in place.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.ghostrack-ci-node;
+
+  home = "/home/radicle";
+  radHome = "${home}/.radicle";
+  key = "${radHome}/keys/radicle";
+  brokers = {
+    cib = {
+      description = "Radicle CI broker (GhostRack CI)";
+      config = "${home}/ci.yaml";
+    };
+    cib-paid = {
+      description = "Radicle CI broker for paid repositories (GhostRack CI)";
+      config = "${home}/ci-paid.yaml";
+    };
+  };
+  sourceState = "/var/lib/ghostrack-ci-source";
+  nodeId = "${sourceState}/node-id";
+  readKeys = "${sourceState}/read-keys";
+  # The adapters' spool: a reboot ends every adapter, so it lives in RAM.
+  spool = "/run/ghostrack-ci";
+
+  sourceNode = pkgs.callPackage ./ci-source-node.nix { };
+  adapter = pkgs.callPackage ./adapter.nix { };
+
+  sourceConfig = (pkgs.formats.toml { }).generate "ci-source.toml" {
+    node_file = nodeId;
+    listen = "0.0.0.0:${toString cfg.sourcePort}";
+    control = "/run/ghostrack-ci-source/control.sock";
+    # The store and its tag inventory beside it, apart from the files the
+    # app writes.
+    root = "${sourceState}/store";
+    storage = "${radHome}/storage";
+    read_keys = [ readKeys ];
+    bytes = cfg.sourceBytes;
+    entries = 64;
+    workers = 2;
+    readers = 16;
+  };
+
+  broker = name: broker: {
+    inherit (broker) description;
+    after = [ "radicle-node.service" ];
+    wants = [ "radicle-node.service" ];
+    wantedBy = [ "multi-user.target" ];
+    unitConfig.ConditionPathExists = [
+      key
+      brokers.cib.config
+      brokers.cib-paid.config
+    ];
+    # A switch never ends running jobs: the app restarts the brokers when
+    # none of their adapters runs.
+    restartIfChanged = false;
+    stopIfChanged = false;
+    path = [ pkgs.git ];
+    environment = {
+      HOME = home;
+      RAD_HOME = radHome;
+      RAD_PASSPHRASE = "";
+      RUST_LOG = "info";
+    };
+    serviceConfig = {
+      User = "radicle";
+      Group = "radicle";
+      ExecStart = "${lib.getExe' pkgs.radicle-ci-broker "cib"} --config ${broker.config} process-events";
+      KillMode = "control-group";
+      Restart = "always";
+      RestartSec = 5;
+    };
+  };
+in
+{
+  options.services.ghostrack-ci-node = {
+    enable = lib.mkEnableOption "the Radicle CI node of the GhostRack CI app";
+    sourcePort = lib.mkOption {
+      type = lib.types.port;
+      default = 8780;
+      description = "The port the source service serves builders on, behind a proxy that terminates HTTPS.";
+    };
+    sourceBytes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 10 * 1024 * 1024 * 1024;
+      description = "The storage the source service keeps sources in, in bytes.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    users.users.radicle = {
+      isSystemUser = true;
+      group = "radicle";
+      inherit home;
+      createHome = true;
+    };
+    users.groups.radicle = { };
+
+    environment.systemPackages = [
+      # rad, radicle-node and git-remote-rad
+      pkgs.radicle-node
+      pkgs.radicle-artifact
+      # cib and cibtool
+      pkgs.radicle-ci-broker
+      adapter
+      pkgs.git
+      pkgs.jq
+      pkgs.procps
+      pkgs.util-linux
+      pkgs.coreutils
+      pkgs.bash
+    ];
+
+    environment.etc."ghostrack-radicle-ci/version".source = ../crates/node-wire/VERSION;
+
+    systemd.tmpfiles.rules = [
+      "d ${radHome} 0700 radicle radicle -"
+      "d ${radHome}/keys 0700 radicle radicle -"
+      "d ${spool} 0700 radicle radicle -"
+      "d ${spool}/requests 0700 radicle radicle -"
+      "d ${spool}/results 0700 radicle radicle -"
+    ];
+
+    systemd.services = lib.mapAttrs broker brokers // {
+      radicle-node = {
+        description = "Radicle node (GhostRack CI)";
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        wantedBy = [ "multi-user.target" ];
+        unitConfig.ConditionPathExists = key;
+        path = [ pkgs.git ];
+        environment = {
+          HOME = home;
+          RAD_HOME = radHome;
+          RUST_LOG = "info";
+        };
+        serviceConfig = {
+          User = "radicle";
+          Group = "radicle";
+          # node.db rebuilds from gossip: it and its WAL stay in RAM.
+          RuntimeDirectory = "radicle-node";
+          RuntimeDirectoryPreserve = "yes";
+          ExecStartPre = [
+            "${pkgs.coreutils}/bin/mkdir -p ${radHome}/node"
+            "${pkgs.coreutils}/bin/ln -sfn /run/radicle-node/node.db ${radHome}/node/node.db"
+          ];
+          ExecStart = "${lib.getExe' pkgs.radicle-node "radicle-node"} --force";
+          KillMode = "process";
+          LimitNOFILE = 65536;
+          Restart = "always";
+          RestartSec = 5;
+        };
+      };
+
+      ghostrack-ci-source = {
+        description = "GhostRack Radicle CI source store";
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        wantedBy = [ "multi-user.target" ];
+        unitConfig.ConditionPathExists = [
+          nodeId
+          readKeys
+        ];
+        path = [ pkgs.git ];
+        serviceConfig = {
+          ExecStart = "${lib.getExe sourceNode} --config ${sourceConfig}";
+          RuntimeDirectory = "ghostrack-ci-source";
+          RuntimeDirectoryMode = "0700";
+          StateDirectory = "ghostrack-ci-source";
+          StateDirectoryMode = "0700";
+          UMask = "0077";
+          Restart = "on-failure";
+          RestartSec = 5;
+          NoNewPrivileges = true;
+          PrivateTmp = true;
+          ProtectSystem = "strict";
+        };
+      };
+    };
+  };
+}
