@@ -1,5 +1,10 @@
 # The CI node's source service, built from this workspace.
-{ lib, rustPlatform }:
+{
+  lib,
+  rustPlatform,
+  pkg-config,
+  aws-lc,
+}:
 let
   manifest = (lib.importTOML ../crates/ci-source-node/Cargo.toml).package;
 in
@@ -24,6 +29,9 @@ rustPlatform.buildRustPackage {
     };
   };
   cargoBuildFlags = [ "--package=${manifest.name}" ];
+  # rustls uses aws-lc-rs; nixpkgs builds it against the packaged AWS-LC.
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ aws-lc ];
   # The tests run Git and runuser against fixtures; the repository's CI runs
   # them with cargo.
   doCheck = false;
