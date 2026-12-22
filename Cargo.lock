@@ -584,9 +584,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostrack-grant"
+version = "0.1.0"
+source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=9de30d2e671ef9bd23726e906c3a6908a0a7c16e#9de30d2e671ef9bd23726e906c3a6908a0a7c16e"
+dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "thiserror",
+]
+
+[[package]]
 name = "ghostrack-node-listener"
 version = "0.1.0"
-source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=e94e0cc2051ba99ecd8b687d1831f7de973746cc#e94e0cc2051ba99ecd8b687d1831f7de973746cc"
+source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=9de30d2e671ef9bd23726e906c3a6908a0a7c16e#9de30d2e671ef9bd23726e906c3a6908a0a7c16e"
 dependencies = [
  "anyhow",
  "axum",
@@ -603,14 +613,14 @@ dependencies = [
 [[package]]
 name = "ghostrack-source-store"
 version = "0.1.0"
-source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=e94e0cc2051ba99ecd8b687d1831f7de973746cc#e94e0cc2051ba99ecd8b687d1831f7de973746cc"
+source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=9de30d2e671ef9bd23726e906c3a6908a0a7c16e#9de30d2e671ef9bd23726e906c3a6908a0a7c16e"
 dependencies = [
  "anyhow",
  "axum",
- "base64",
  "chrono",
  "ed25519-dalek",
  "futures-util",
+ "ghostrack-grant",
  "serde",
  "serde_json",
  "sha2",
