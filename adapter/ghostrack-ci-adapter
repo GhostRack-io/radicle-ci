@@ -1,7 +1,7 @@
 #!/bin/sh
 # GhostRack Radicle CI adapter: spools the broker's request for the GhostRack
 # CI app and answers with the app's result.
-spool=${GHOSTRACK_CI_SPOOL:-/var/lib/ghostrack-ci}
+spool=${GHOSTRACK_CI_SPOOL:-/run/ghostrack-ci}
 timeout=${GHOSTRACK_CI_TIMEOUT:-52200}
 poll=${GHOSTRACK_CI_POLL:-2}
 request_bytes=${GHOSTRACK_CI_REQUEST_BYTES:-1048576}

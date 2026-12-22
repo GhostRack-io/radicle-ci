@@ -22,7 +22,8 @@ cargo install --path . --locked
 ```
 
 The repository's flake also provides the script as the package
-`ghostrack-ci-adapter`.
+`ghostrack-ci-adapter`, which the CI node's NixOS module installs as
+`/run/current-system/sw/bin/ghostrack-ci-adapter`.
 
 Point the broker at the path where you installed the adapter. This
 example uses the shell script's installation path.
@@ -55,9 +56,10 @@ repository is not private, and the account's run page otherwise. The
 adapter reads that field with `jq`; without `jq` it gives the account's
 page.
 
-The default spool is `/var/lib/ghostrack-ci`. Provision the spool and
-its `requests/` and `results/` directories with mode 0700, owned by
-the account under which the broker runs. The adapter creates request
+The default spool is `/run/ghostrack-ci`, in RAM: a reboot ends every
+adapter anyway. Provision the spool and its `requests/` and `results/`
+directories with mode 0700, owned by the account under which the broker
+runs. The adapter creates request
 files with an owner-only umask. The GhostRack CI app needs access to the
 same spool. It writes a single `finished` line to a temporary file in
 `results/`, then atomically renames it to `results/<id>.json`. For success,

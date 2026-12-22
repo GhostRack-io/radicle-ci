@@ -240,3 +240,20 @@ fn the_adapter_keeps_at_most_the_request_limit() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
 }
+
+/// Without its environment the adapter uses the spool the CI node's module
+/// keeps in RAM, and the app's timings and pages.
+#[test]
+fn the_adapter_defaults_are_the_ci_nodes() {
+    let script = std::fs::read_to_string(script()).unwrap();
+    for default in [
+        "spool=${GHOSTRACK_CI_SPOOL:-/run/ghostrack-ci}\n",
+        "timeout=${GHOSTRACK_CI_TIMEOUT:-52200}\n",
+        "poll=${GHOSTRACK_CI_POLL:-2}\n",
+        "request_bytes=${GHOSTRACK_CI_REQUEST_BYTES:-1048576}\n",
+        "public_runs=${GHOSTRACK_CI_PUBLIC_RUNS:-https://ci.radicle.ghostrack.io/runs}\n",
+        "account_runs=${GHOSTRACK_CI_ACCOUNT_RUNS:-https://ghostrack.io/apps/radicle_ci/runs}\n",
+    ] {
+        assert!(script.contains(default), "{default}");
+    }
+}

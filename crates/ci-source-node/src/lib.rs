@@ -54,6 +54,21 @@ use tokio::{
 use uuid::Uuid;
 
 const MAXIMUM_SOURCE: u64 = 1 << 30;
+
+/// The programs the service runs and the `PATH` it gives them.
+#[derive(Clone, Copy)]
+struct Programs {
+    git: &'static str,
+    sh: &'static str,
+    path: &'static str,
+}
+
+/// The node's: its system profile.
+const NODE: Programs = Programs {
+    git: paths::GIT,
+    sh: paths::SH,
+    path: paths::PATH,
+};
 const PREPARE: Duration = Duration::from_mins(5);
 
 #[derive(Deserialize)]
@@ -255,7 +270,8 @@ async fn tag_scan(
         if identity.visibility != "public" || !identity.delegates.contains(&scan.delegate) {
             return Ok(TagScanResult::Private);
         }
-        let tags = list_tags(&service.storage, &scan).await.map_err(|error| {
+        let listed = list_tags(NODE, &service.storage, &scan).await;
+        let tags = listed.map_err(|error| {
             tracing::debug!(%error, source = %scan.source, "Radicle tag inventory read failed");
             StatusCode::SERVICE_UNAVAILABLE
         })?;
@@ -282,7 +298,7 @@ async fn tag_scan(
 
 async fn tag_identity(scan: &TagScan) -> Result<Document, StatusCode> {
     let argv = paths::rad_argv(&["inspect", &scan.repository, "--identity"]);
-    tag_command(&argv, &[], 64 * 1024)
+    tag_command(NODE.path, &argv, &[], 64 * 1024)
         .await
         .ok()
         .and_then(|answer| document(&answer))
@@ -331,10 +347,14 @@ async fn tag_page(
     Ok(Json(page))
 }
 
-async fn list_tags(storage: &Path, scan: &TagScan) -> anyhow::Result<BTreeMap<String, String>> {
+async fn list_tags(
+    programs: Programs,
+    storage: &Path,
+    scan: &TagScan,
+) -> anyhow::Result<BTreeMap<String, String>> {
     let repository = storage.join(rid_segment(&scan.repository));
     let git = [
-        paths::GIT.to_owned(),
+        programs.git.to_owned(),
         "--git-dir".to_owned(),
         repository
             .to_str()
@@ -359,7 +379,7 @@ async fn list_tags(storage: &Path, scan: &TagScan) -> anyhow::Result<BTreeMap<St
             descendants,
         ])
         .collect::<Vec<_>>();
-    let listing = tag_command(&argv, &[], LISTING_BYTES).await?;
+    let listing = tag_command(programs.path, &argv, &[], LISTING_BYTES).await?;
     let mut refs = Vec::new();
     let mut requests = String::new();
     for line in listing.lines() {
@@ -392,7 +412,7 @@ async fn list_tags(storage: &Path, scan: &TagScan) -> anyhow::Result<BTreeMap<St
             "--batch-check=%(objectname) %(objecttype)".into(),
         ])
         .collect::<Vec<_>>();
-    let peeled = tag_command(&argv, requests.as_bytes(), LISTING_BYTES).await?;
+    let peeled = tag_command(programs.path, &argv, requests.as_bytes(), LISTING_BYTES).await?;
     anyhow::ensure!(
         peeled.lines().count() == refs.len(),
         "incomplete Radicle tag listing"
@@ -417,12 +437,17 @@ async fn list_tags(storage: &Path, scan: &TagScan) -> anyhow::Result<BTreeMap<St
     Ok(tags)
 }
 
-async fn tag_command(argv: &[String], input: &[u8], limit: usize) -> anyhow::Result<String> {
+async fn tag_command(
+    path: &str,
+    argv: &[String],
+    input: &[u8],
+    limit: usize,
+) -> anyhow::Result<String> {
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir("/")
         .env_clear()
-        .env("PATH", paths::SOURCE_PATH)
+        .env("PATH", path)
         .env("LC_ALL", "C")
         .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::piped())
@@ -510,7 +535,8 @@ async fn admitted(service: Arc<Service>, request: Bundle) -> Result<Prepared, St
     tokio::spawn(async move {
         let _slot = slot;
         let deadline = Instant::now() + PREPARE.min(accepted_for);
-        if let Err(error) = run_bundle(&service.storage, &scratch, &request, source, deadline).await
+        if let Err(error) =
+            run_bundle(NODE, &service.storage, &scratch, &request, source, deadline).await
         {
             if let Err(write_error) = tokio::fs::File::create(&rejected).await {
                 tracing::warn!(%write_error, run = %request.id, "could not persist CI source rejection");
@@ -522,6 +548,7 @@ async fn admitted(service: Arc<Service>, request: Bundle) -> Result<Prepared, St
 }
 
 async fn run_bundle(
+    programs: Programs,
     storage: &Path,
     scratch: &Path,
     request: &Bundle,
@@ -538,7 +565,7 @@ async fn run_bundle(
     // Git writes only to stdout; the store counts and hashes every chunk.
     let rid = rid_segment(&request.rid);
     let repository = storage.join(rid);
-    let mut command = Command::new(paths::SH);
+    let mut command = Command::new(programs.sh);
     command
         .arg("-ec")
         .arg(
@@ -665,6 +692,13 @@ mod tests {
 
     use super::*;
 
+    /// The test host's programs, where the node's system profile is not.
+    const HOST: Programs = Programs {
+        git: "/usr/bin/git",
+        sh: "/bin/sh",
+        path: "/usr/bin:/bin",
+    };
+
     #[tokio::test]
     async fn source_node_reopens_bundle_and_tag_state_independently() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -739,24 +773,36 @@ mod tests {
         );
         let example = include_str!("../ci-source.toml.example");
         let parsed: Config = toml::from_str(example)?;
-        assert!(parsed.node.is_some() && parsed.node_file.is_none());
-        // The store refuses any file in its root, so the commented
-        // alternative points outside it.
-        let with_file: Config = toml::from_str(
+        // The store refuses any file in its root, so the node's file is
+        // outside it.
+        let node_file = parsed.node_file.expect("node_file in the example");
+        assert!(parsed.node.is_none() && !node_file.starts_with(&parsed.root));
+        assert_eq!(node_file, Path::new(paths::NODE_ID));
+        assert_eq!(parsed.read_keys, [Path::new(paths::READ_KEYS)]);
+        assert_eq!(parsed.control, Path::new(paths::CONTROL));
+        assert_eq!(parsed.storage, Path::new(paths::STORAGE));
+        // The commented alternative names the UUID itself.
+        let with_node: Config = toml::from_str(
             &example
-                .replace("\nnode = ", "\n# node = ")
-                .replace("# node_file = ", "node_file = "),
+                .replace("\nnode_file = ", "\n# node_file = ")
+                .replace("# node = ", "node = "),
         )?;
-        let node_file = with_file.node_file.expect("node_file in the example");
-        assert!(with_file.node.is_none() && !node_file.starts_with(&with_file.root));
+        assert!(with_node.node.is_some() && with_node.node_file.is_none());
         Ok(())
     }
 
     #[tokio::test]
-    async fn tag_identity_runner_finds_runuser_with_an_empty_inherited_path() -> anyhow::Result<()>
-    {
-        let version = tag_command(&["runuser".into(), "--version".into()], &[], 1024).await?;
-        assert!(version.contains("runuser"));
+    async fn tag_identity_runner_gives_its_programs_the_system_profile() -> anyhow::Result<()> {
+        // runuser is found on this PATH on the node (the module installs
+        // util-linux); here the shell is named by its path.
+        let path = tag_command(
+            NODE.path,
+            &["/bin/sh".into(), "-c".into(), "printf %s \"$PATH\"".into()],
+            &[],
+            1024,
+        )
+        .await?;
+        assert_eq!(path, paths::PATH);
         Ok(())
     }
 
@@ -932,7 +978,7 @@ mod tests {
             repository: rid.clone(),
             delegate: "did:key:zdelegate".into(),
         };
-        let tags = list_tags(&storage, &scan).await.unwrap();
+        let tags = list_tags(HOST, &storage, &scan).await.unwrap();
         assert_eq!(
             tags,
             BTreeMap::from([
@@ -945,7 +991,7 @@ mod tests {
             format!("{}\n", "f".repeat(40)),
         )
         .unwrap();
-        assert!(list_tags(&storage, &scan).await.is_err());
+        assert!(list_tags(HOST, &storage, &scan).await.is_err());
         let now = Utc::now().timestamp();
         let id = Uuid::now_v7();
         let node = Uuid::now_v7();
@@ -985,6 +1031,7 @@ mod tests {
         std::fs::create_dir_all(&locks).unwrap();
         std::fs::write(locks.join("ci.lock"), b"interrupted").unwrap();
         run_bundle(
+            HOST,
             &storage,
             &scratch,
             &Bundle {

@@ -32,8 +32,11 @@ radicle-node insecure because traffic between nodes is neither encrypted nor
 authenticated, so a configuration permits it explicitly.
 
 The app writes the node's key and configs at runtime. Until they are in place
-each unit stays inactive. A switch never restarts the brokers, so it does not
-end running jobs.
+each unit stays inactive. A switch restarts none of the node's units, so it
+never ends a running job: the app restarts a unit whose program changed once
+no adapter runs. The paths the app and the node share are in
+`crates/node-wire/src/paths.rs`; the node's programs are those of its system
+profile, `/run/current-system/sw/bin`.
 
 ## The artifact node's NixOS module
 

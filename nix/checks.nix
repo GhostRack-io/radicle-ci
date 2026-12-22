@@ -35,6 +35,34 @@ let
       name: !services.${name}.restartIfChanged && !services.${name}.stopIfChanged
     ) [ "cib" "cib-paid" ];
 
+    # The app restarts a unit whose program changed once no adapter runs.
+    "a switch restarts no unit of the node" = lib.all (name: !services.${name}.restartIfChanged) [
+      "radicle-node"
+      "cib"
+      "cib-paid"
+      "ghostrack-ci-source"
+    ];
+
+    # The app's stale-unit check compares a unit's running program with
+    # the one its ExecStart names.
+    "each unit's ExecStart names its program" = lib.all (
+      name: lib.hasPrefix "/nix/store/" services.${name}.serviceConfig.ExecStart
+    ) [ "radicle-node" "cib" "cib-paid" "ghostrack-ci-source" ];
+
+    "the node has the programs the app runs" =
+      lib.all (package: lib.elem package config.environment.systemPackages) [
+        pkgs.bash
+        pkgs.curl
+        pkgs.util-linux
+        pkgs.procps
+        pkgs.jq
+        pkgs.git
+      ]
+      && lib.elem "ghostrack-ci-adapter" (map lib.getName config.environment.systemPackages);
+
+    "the app's files have their directory" =
+      lib.elem "d /var/lib/ghostrack-ci-source 0700 root root -" config.systemd.tmpfiles.rules;
+
     "the source service waits for its node ID and read keys" =
       lib.all (path: lib.elem path (conditions "ghostrack-ci-source"))
         [

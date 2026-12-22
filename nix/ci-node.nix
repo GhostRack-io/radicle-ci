@@ -14,6 +14,13 @@
 #   /var/lib/ghostrack-ci-source/read-keys   the source read keys
 # A unit whose files are missing stays inactive, and the app starts it once
 # they are in place.
+#
+# A switch restarts none of the node's units, so it never ends a running
+# job: the app restarts a unit whose program changed once no adapter runs.
+#
+# The paths the app and the source service share with this module are
+# crates/node-wire/src/paths.rs's; a test there checks that each is named
+# here.
 {
   config,
   lib,
@@ -24,7 +31,8 @@ let
   cfg = config.services.ghostrack-ci-node;
 
   home = "/home/radicle";
-  radHome = "${home}/.radicle";
+  radHome = "/home/radicle/.radicle";
+  storage = "/home/radicle/.radicle/storage";
   key = "${radHome}/keys/radicle";
   brokers = {
     cib = {
@@ -36,11 +44,16 @@ let
       config = "${home}/ci-paid.yaml";
     };
   };
+  # The node's provision version, which the app reads.
+  versionFile = "/etc/ghostrack-radicle-ci/version";
   sourceState = "/var/lib/ghostrack-ci-source";
-  nodeId = "${sourceState}/node-id";
-  readKeys = "${sourceState}/read-keys";
+  nodeId = "/var/lib/ghostrack-ci-source/node-id";
+  readKeys = "/var/lib/ghostrack-ci-source/read-keys";
+  control = "/run/ghostrack-ci-source/control.sock";
   # The adapters' spool: a reboot ends every adapter, so it lives in RAM.
   spool = "/run/ghostrack-ci";
+  requests = "/run/ghostrack-ci/requests";
+  results = "/run/ghostrack-ci/results";
 
   sourceNode = pkgs.callPackage ./ci-source-node.nix { };
   adapter = pkgs.callPackage ./adapter.nix { };
@@ -48,11 +61,11 @@ let
   sourceConfig = (pkgs.formats.toml { }).generate "ci-source.toml" {
     node_file = nodeId;
     listen = "0.0.0.0:${toString cfg.sourcePort}";
-    control = "/run/ghostrack-ci-source/control.sock";
+    inherit control;
     # The store and its tag inventory beside it, apart from the files the
     # app writes.
     root = "${sourceState}/store";
-    storage = "${radHome}/storage";
+    inherit storage;
     read_keys = [ readKeys ];
     bytes = cfg.sourceBytes;
     entries = 64;
@@ -70,8 +83,6 @@ let
       brokers.cib.config
       brokers.cib-paid.config
     ];
-    # A switch never ends running jobs: the app restarts the brokers when
-    # none of their adapters runs.
     restartIfChanged = false;
     stopIfChanged = false;
     path = [ pkgs.git ];
@@ -124,20 +135,25 @@ in
       adapter
       pkgs.git
       pkgs.jq
+      # pgrep, for the app's idle check
       pkgs.procps
+      # runuser, which the app and the source service run rad with
       pkgs.util-linux
       pkgs.coreutils
       pkgs.bash
+      pkgs.curl
     ];
 
-    environment.etc."ghostrack-radicle-ci/version".source = ../crates/node-wire/VERSION;
+    environment.etc.${lib.removePrefix "/etc/" versionFile}.source = ../crates/node-wire/VERSION;
 
     systemd.tmpfiles.rules = [
       "d ${radHome} 0700 radicle radicle -"
       "d ${radHome}/keys 0700 radicle radicle -"
       "d ${spool} 0700 radicle radicle -"
-      "d ${spool}/requests 0700 radicle radicle -"
-      "d ${spool}/results 0700 radicle radicle -"
+      "d ${requests} 0700 radicle radicle -"
+      "d ${results} 0700 radicle radicle -"
+      # The app writes the source service's node ID and read keys here.
+      "d ${sourceState} 0700 root root -"
     ];
 
     systemd.services = lib.mapAttrs broker brokers // {
@@ -147,6 +163,7 @@ in
         wants = [ "network-online.target" ];
         wantedBy = [ "multi-user.target" ];
         unitConfig.ConditionPathExists = key;
+        restartIfChanged = false;
         path = [ pkgs.git ];
         environment = {
           HOME = home;
@@ -180,6 +197,7 @@ in
           nodeId
           readKeys
         ];
+        restartIfChanged = false;
         path = [ pkgs.git ];
         serviceConfig = {
           ExecStart = "${lib.getExe sourceNode} --config ${sourceConfig}";
