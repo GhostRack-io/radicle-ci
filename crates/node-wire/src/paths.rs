@@ -51,6 +51,12 @@ pub const SPOOL: &str = "/run/ghostrack-ci";
 pub const REQUESTS: &str = "/run/ghostrack-ci/requests";
 pub const RESULTS: &str = "/run/ghostrack-ci/results";
 
+/// The variable in each of the node's units' environment that stamps the
+/// unit's settings (a hash of all the module defines it with). A switch
+/// restarts none of the units: the app restarts one whose running process
+/// carries another stamp than the unit names now, or another program.
+pub const UNIT_STAMP: &str = "GHOSTRACK_CI_UNIT";
+
 /// `rad` with `args`, as the `radicle` user.
 #[must_use]
 pub fn rad_argv(args: &[&str]) -> Vec<String> {
@@ -105,7 +111,8 @@ mod tests {
     }
 
     /// The NixOS module names each file the app and the source service
-    /// share with it, so that the table and the module cannot drift.
+    /// share with it, and the units' stamp, so that the table and the
+    /// module cannot drift.
     #[test]
     fn the_nixos_module_names_each_shared_file() {
         let module = include_str!("../../../nix/ci-node.nix");
@@ -123,5 +130,6 @@ mod tests {
         ] {
             assert!(module.contains(&format!("\"{path}\"")), "{path}");
         }
+        assert!(module.contains(&format!("stamp = \"{UNIT_STAMP}\";")));
     }
 }
