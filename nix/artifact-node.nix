@@ -63,8 +63,9 @@ in
           "s3.toml:none"
         ];
         LimitNOFILE = 65536;
-        # A backing store that refuses the node's key is not asked again and
-        # again from the address the node shares with others.
+        # A start that fails, on a secret it cannot read or without the app's
+        # answer, is tried again ever later. A backing store that refuses the
+        # node's key does not end the node, which waits by itself.
         Restart = "always";
         RestartSec = 5;
         RestartSteps = 6;

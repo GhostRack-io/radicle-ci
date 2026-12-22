@@ -23,7 +23,15 @@
 //! up by bulk transfers: one channel stays theirs. A freed channel goes to the
 //! calls waiting for one, a reader's among them, before the next bulk transfer
 //! queues for it.
-use std::sync::{Mutex, PoisonError};
+//!
+//! A server that refuses the login is not asked again by every call: some
+//! block an address after a few, and the node may share its own. No call
+//! dials it for [`REFUSED_FIRST`], then twice as long after each refusal in a
+//! row, at most [`REFUSED_LONGEST`].
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures_util::future::{BoxFuture, join_all};
@@ -35,7 +43,10 @@ use ghostrack_sftp::{
     Connections, Create, FilesystemUsage, Options, Profile, Target, parent, permissions,
     regular_size,
 };
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::{Instant, timeout},
+};
 use uuid::Uuid;
 
 use super::backing::{BackingError, Lane, MAX_MEMBERS, ObjectStore};
@@ -51,6 +62,10 @@ const MAX_SMALL: usize = 4 << 20;
 /// The most entries a copy's directory and its `blobs` hold together: its
 /// files plus room for staged files that crashed writers left behind.
 const MAX_LISTED: usize = MAX_MEMBERS + 1024;
+/// How long no call dials a server that refused the login, at first and at
+/// most.
+const REFUSED_FIRST: Duration = Duration::from_mins(1);
+const REFUSED_LONGEST: Duration = Duration::from_mins(5);
 /// The file type bits of a mode.
 const TYPE_BITS: u32 = 0o170_000;
 
@@ -62,6 +77,7 @@ impl Profile for ArtifactStore {
     const LABEL: &'static str = "artifact store";
 }
 
+type Connection = ghostrack_sftp::Connection<ArtifactStore>;
 type Channel = ghostrack_sftp::Channel<ArtifactStore>;
 type RequestFailure = ghostrack_sftp::RequestFailure<ArtifactStore>;
 
@@ -75,12 +91,32 @@ pub struct Sftp {
     node_id: Uuid,
     options: Options,
     connections: Connections<ArtifactStore>,
+    /// The server's last refusal, until a login succeeds. Held while a call
+    /// connects, so that those waiting for it do not dial after a refusal.
+    refused: tokio::sync::Mutex<Option<Refused>>,
     channels: Semaphore,
     /// Taken by every put and every [`Lane::Bulk`] read before its channel
     /// slot, and given back after it ([`BULK`]).
     bulk: Semaphore,
     /// Channels the last calls left, the most recent last.
     idle: Mutex<Vec<Channel>>,
+}
+
+/// A login the server refused.
+struct Refused {
+    /// No call dials before this.
+    until: Instant,
+    /// How long that was from the refusal.
+    wait: Duration,
+}
+
+/// Whether connecting failed because the server's host key is not the pinned
+/// one, or because it refused the key or hung up on it, rather than because
+/// it was not reached. The shared client says so in its message only.
+fn is_refusal(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.ends_with("SSH host key does not match")
+        || message.ends_with("SSH server refused the configured private key")
 }
 
 /// A channel in use, holding one of the node's channel slots. Dropped, it
@@ -334,6 +370,7 @@ impl Sftp {
             node_id,
             options: Options::default(),
             connections: Connections::default(),
+            refused: tokio::sync::Mutex::default(),
             channels: Semaphore::new(CHANNELS),
             bulk: Semaphore::new(BULK),
             idle: Mutex::default(),
@@ -361,9 +398,7 @@ impl Sftp {
         let channel = if let Some(channel) = self.idle_channel() {
             channel
         } else {
-            let connection = Box::pin(self.connections.get(&self.target, &self.options))
-                .await
-                .map_err(|e| failure(&e))?;
+            let connection = Box::pin(self.connection()).await?;
             Box::pin(connection.channel(&self.options))
                 .await
                 .map_err(|e| failure(&e))?
@@ -373,6 +408,45 @@ impl Sftp {
             idle: &self.idle,
             _slot: slot,
         })
+    }
+
+    /// The connection, made anew when it no longer works, unless the server
+    /// refused the login a short while ago.
+    async fn connection(&self) -> Result<Arc<Connection>, BackingError> {
+        // The bound covers the wait for another call's attempt too.
+        let connected = timeout(self.options.connect_timeout, async {
+            let mut refused = self.refused.lock().await;
+            if refused
+                .as_ref()
+                .is_some_and(|refused| Instant::now() < refused.until)
+            {
+                return Err(BackingError::Unavailable);
+            }
+            match self.connections.get(&self.target, &self.options).await {
+                Ok(connection) => {
+                    *refused = None;
+                    Ok(connection)
+                }
+                Err(error) if is_refusal(&error) => {
+                    let wait = refused
+                        .as_ref()
+                        .map_or(REFUSED_FIRST, |last| (last.wait * 2).min(REFUSED_LONGEST));
+                    *refused = Some(Refused {
+                        until: Instant::now() + wait,
+                        wait,
+                    });
+                    tracing::warn!(
+                        next_login_seconds = wait.as_secs(),
+                        "{error:#}; it is not asked again until then"
+                    );
+                    Err(BackingError::Unavailable)
+                }
+                Err(error) => Err(failure(&error)),
+            }
+        });
+        connected
+            .await
+            .unwrap_or_else(|_| Err(unavailable("connection timed out", &self.work)))
     }
 
     /// The most recent idle channel whose connection works; the others
@@ -781,6 +855,17 @@ impl ObjectStore for Sftp {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ghostrack_sftp::russh::{
+        self,
+        keys::{
+            HashAlg, PrivateKey,
+            ssh_key::{Fingerprint, private::Ed25519Keypair},
+        },
+        server,
+    };
+
     use super::*;
 
     fn stats(fragment: u64, blocks: u64, free: u64, available: u64) -> Statvfs {
@@ -820,16 +905,14 @@ mod tests {
     #[test]
     fn keys_are_plain_segments_below_the_work_directory() {
         let sftp = |directory| {
-            let key = ghostrack_sftp::russh::keys::PrivateKey::from(
-                ghostrack_sftp::russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[1; 32]),
-            );
+            let key = PrivateKey::from(Ed25519Keypair::from_seed(&[1; 32]));
             Sftp::new(
                 Target {
                     host: "127.0.0.1".to_owned(),
                     port: 22,
                     user: "artifacts".to_owned(),
-                    private_key: std::sync::Arc::new(key),
-                    host_key: ghostrack_sftp::russh::keys::ssh_key::Fingerprint::Sha256([0; 32]),
+                    private_key: Arc::new(key),
+                    host_key: Fingerprint::Sha256([0; 32]),
                 },
                 directory,
                 Uuid::nil(),
@@ -866,5 +949,122 @@ mod tests {
         );
         assert_eq!(components("store/p/v1"), ["store", "store/p", "store/p/v1"]);
         assert_eq!(components("/v1"), ["/v1"]);
+    }
+
+    /// An SSH server that accepts no login: it refuses the key, or hangs up
+    /// on it.
+    #[derive(Clone, Copy)]
+    struct Refuses {
+        hangs_up: bool,
+    }
+
+    impl server::Handler for Refuses {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: &russh::keys::PublicKey,
+        ) -> Result<server::Auth, Self::Error> {
+            if self.hangs_up {
+                return Err(russh::Error::Disconnect);
+            }
+            Ok(server::Auth::reject())
+        }
+    }
+
+    /// Such a server on a loopback port, and the connections it took.
+    async fn server(refuses: Refuses) -> (Target, Arc<AtomicUsize>) {
+        let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[2; 32]));
+        let fingerprint = host_key.public_key().fingerprint(HashAlg::Sha256);
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::ZERO,
+            ..server::Config::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let logins = Arc::new(AtomicUsize::new(0));
+        let taken = Arc::clone(&logins);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                taken.fetch_add(1, Ordering::Relaxed);
+                let config = Arc::clone(&config);
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(config, socket, refuses).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        let target = Target {
+            host: "127.0.0.1".to_owned(),
+            port,
+            user: "artifacts".to_owned(),
+            private_key: Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[1; 32]))),
+            host_key: fingerprint,
+        };
+        (target, logins)
+    }
+
+    /// Let `time` pass without waiting for it.
+    async fn pass(time: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(time).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_is_not_tried_again_by_every_call() {
+        for (hangs_up, pinned) in [(false, true), (true, true), (false, false)] {
+            let (mut target, logins) = server(Refuses { hangs_up }).await;
+            if !pinned {
+                target.host_key = Fingerprint::Sha256([0; 32]);
+            }
+            let store = Sftp::new(target, "store", Uuid::nil());
+            // More calls than channels, at once and one after another.
+            let calls = || async {
+                let calls = (0..2 * CHANNELS).map(|_| store.head("v1/c/done"));
+                for answer in join_all(calls).await {
+                    assert_eq!(answer, Err(BackingError::Unavailable));
+                }
+                assert_eq!(
+                    store.delete("v1/c/done").await,
+                    Err(BackingError::Unavailable)
+                );
+                logins.load(Ordering::Relaxed)
+            };
+            assert_eq!(calls().await, 1);
+            // Each refusal in a row doubles the wait, up to the longest.
+            let mut tried = 1;
+            for minutes in [1, 2, 4, 5, 5] {
+                pass(Duration::from_secs(minutes * 60 - 5)).await;
+                assert_eq!(calls().await, tried, "{minutes}");
+                pass(Duration::from_secs(5)).await;
+                tried += 1;
+                assert_eq!(calls().await, tried, "{minutes}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_that_is_not_reached_is_tried_by_the_next_call() {
+        let (mut target, logins) = server(Refuses { hangs_up: false }).await;
+        // Nothing listens on port 1.
+        let port = std::mem::replace(&mut target.port, 1);
+        let mut store = Sftp::new(target, "store", Uuid::nil());
+        for _ in 0..2 {
+            assert_eq!(
+                store.head("v1/c/done").await,
+                Err(BackingError::Unavailable)
+            );
+        }
+        assert!(store.refused.lock().await.is_none());
+        store.target.port = port;
+        assert_eq!(
+            store.head("v1/c/done").await,
+            Err(BackingError::Unavailable)
+        );
+        assert_eq!(logins.load(Ordering::Relaxed), 1);
     }
 }
