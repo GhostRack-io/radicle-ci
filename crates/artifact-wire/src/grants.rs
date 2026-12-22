@@ -1,9 +1,12 @@
-//! Upload grants. A grant is JSON naming the CIDs, kinds and sizes one
-//! upload may bring, signed by the app with one of its grant keys in the
-//! shared envelope ([`ghostrack_grant`]) and in a domain of its own. It
-//! travels as `Authorization: Grant <token>`. A node verifies it offline
+//! Upload grants. A grant's token is JSON naming the CID, kind and size of
+//! the one artifact it admits, signed by the app with one of its grant keys
+//! in the shared envelope ([`ghostrack_grant`]) and in a domain of its own.
+//! It travels as `Authorization: Grant <token>`. A node verifies it offline
 //! with the public keys it fetched before, so uploads work while the app's
 //! backend is down.
+//!
+//! The app grants several artifacts at once with one token for each. Those
+//! tokens share their grant's ID.
 //!
 //! A grant that names a repository and a commit makes a release of what is
 //! uploaded under it.
@@ -14,7 +17,7 @@ use ghostrack_grant::Sealed;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{GrantKey, Kind, MAX_GRANT_ARTIFACTS, parse_cid};
+use crate::{GrantKey, Kind, parse_cid};
 
 /// The grant's version.
 pub const VERSION: u32 = 1;
@@ -39,7 +42,18 @@ pub struct GrantArtifact {
     pub name: String,
 }
 
-/// A grant as signed.
+impl GrantArtifact {
+    /// Whether a grant may name it: a canonical CID of its kind, a size
+    /// the database holds and a name of at most 255 bytes on one line.
+    pub fn well_formed(&self) -> bool {
+        parse_cid(&self.cid).is_some_and(|(kind, _)| kind == self.kind)
+            && i64::try_from(self.bytes).is_ok()
+            && self.name.len() <= MAX_NAME_BYTES
+            && !self.name.contains(['\0', '\n', '\r'])
+    }
+}
+
+/// A grant as signed, for one of its artifacts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
@@ -50,37 +64,19 @@ pub struct Grant {
     pub rid: Option<String>,
     pub commit: Option<String>,
     pub expires_at: DateTime<Utc>,
-    pub artifacts: Vec<GrantArtifact>,
+    pub artifact: GrantArtifact,
 }
 
 impl Grant {
-    /// The artifact of `cid`, when the grant admits it.
+    /// The artifact, when it is `cid`.
     pub fn artifact(&self, cid: &str) -> Option<&GrantArtifact> {
-        self.artifacts.iter().find(|artifact| artifact.cid == cid)
+        (self.artifact.cid == cid).then_some(&self.artifact)
     }
 
-    /// The sum of the artifacts' sizes.
-    pub fn total_bytes(&self) -> u64 {
-        self.artifacts
-            .iter()
-            .fold(0_u64, |sum, artifact| sum.saturating_add(artifact.bytes))
-    }
-
-    /// Whether the grant's shape is one a node accepts: version 1, 1 to
-    /// 256 artifacts, each a canonical CID of its kind, named, and none
-    /// twice.
+    /// Whether the grant's shape is one a node accepts: version 1 and a
+    /// well-formed artifact.
     pub fn well_formed(&self) -> bool {
-        self.v == VERSION
-            && (1..=MAX_GRANT_ARTIFACTS).contains(&self.artifacts.len())
-            && self.artifacts.iter().enumerate().all(|(index, artifact)| {
-                parse_cid(&artifact.cid).is_some_and(|(kind, _)| kind == artifact.kind)
-                    && i64::try_from(artifact.bytes).is_ok()
-                    && artifact.name.len() <= MAX_NAME_BYTES
-                    && !artifact.name.contains(['\0', '\n', '\r'])
-                    && self.artifacts[..index]
-                        .iter()
-                        .all(|before| before.cid != artifact.cid)
-            })
+        self.v == VERSION && self.artifact.well_formed()
     }
 }
 
@@ -112,7 +108,7 @@ impl GrantError {
 /// Why a grant is not signed.
 #[derive(Debug, thiserror::Error)]
 pub enum SignError {
-    /// Fewer artifacts or shorter names fit.
+    /// No well-formed grant is: the largest one fits.
     #[error("the grant is too large")]
     TooLarge,
     #[error("the grant does not serialize")]
@@ -200,12 +196,12 @@ mod tests {
             rid: None,
             commit: None,
             expires_at,
-            artifacts: vec![GrantArtifact {
+            artifact: GrantArtifact {
                 cid: cid_text(Kind::Blob, &[1; 32]),
                 kind: Kind::Blob,
                 bytes: 5,
                 name: "a.bin".into(),
-            }],
+            },
         }
     }
 
@@ -218,6 +214,9 @@ mod tests {
         let valid = grant(key_id, now + chrono::TimeDelta::minutes(10));
         let token = sign(&key, &valid).unwrap();
         assert_eq!(verify(&token, keys, now), Ok(valid.clone()));
+        // It admits its own CID only.
+        assert_eq!(valid.artifact(&valid.artifact.cid), Some(&valid.artifact));
+        assert_eq!(valid.artifact(&cid_text(Kind::Blob, &[2; 32])), None);
         assert_eq!(
             from_authorization(&format!("Grant {token}")),
             Some(token.as_str())
@@ -266,37 +265,33 @@ mod tests {
     }
 
     #[test]
-    fn a_token_fits_one_header_value_or_is_neither_signed_nor_read() {
+    fn the_largest_token_fits_one_header_value_and_a_longer_one_is_refused() {
         let key = SigningKey::from_bytes(&[9; 32]);
         let key_id = Uuid::now_v7();
         let keys = |id: Uuid| (id == key_id).then(|| key.verifying_key());
         let now = Utc::now();
-        let of = |artifacts: u8, name: usize| {
-            let mut grant = grant(key_id, now + chrono::TimeDelta::minutes(10));
-            grant.rid = Some(format!("rad:z{}", "3".repeat(28)));
-            grant.commit = Some("a".repeat(40));
-            grant.artifacts = (0..artifacts)
-                .map(|seed| GrantArtifact {
-                    cid: cid_text(Kind::Blob, &[seed; 32]),
-                    kind: Kind::Blob,
-                    bytes: 1 << 20,
-                    name: "n".repeat(name),
-                })
-                .collect();
-            assert!(grant.well_formed());
-            grant
+        // Each field at its longest: JSON writes a control character in six
+        // bytes, and the time with its nanoseconds.
+        let expires_at = DateTime::from_timestamp(now.timestamp() + 600, 123_456_789).unwrap();
+        let mut largest = grant(key_id, expires_at);
+        largest.rid = Some(format!("rad:z{}", "3".repeat(60)));
+        largest.commit = Some("a".repeat(64));
+        largest.artifact = GrantArtifact {
+            cid: cid_text(Kind::Collection, &[7; 32]),
+            kind: Kind::Collection,
+            bytes: i64::MAX.unsigned_abs(),
+            name: "\u{1}".repeat(MAX_NAME_BYTES),
         };
-        for fits in [of(20, 20), of(7, MAX_NAME_BYTES)] {
-            let token = sign(&key, &fits).unwrap();
-            assert!(format!("Grant {token}").len() <= 4096);
-            assert_eq!(verify(&token, keys, now), Ok(fits));
-        }
-        for large in [of(u8::MAX, 1), of(21, 20), of(8, MAX_NAME_BYTES)] {
-            assert!(matches!(sign(&key, &large), Err(SignError::TooLarge)));
-            let json = serde_json::to_vec(&large).unwrap();
-            let token = ghostrack_grant::seal(&key, DOMAIN, &json, usize::MAX).unwrap();
-            assert_eq!(verify(&token, keys, now), Err(GrantError::Malformed));
-        }
+        assert!(largest.well_formed());
+        let token = sign(&key, &largest).unwrap();
+        assert!(format!("Grant {token}").len() <= MAX_HEADER_VALUE_BYTES);
+        assert_eq!(verify(&token, keys, now), Ok(largest.clone()));
+        // A longer one is neither signed nor read.
+        largest.artifact.name = "n".repeat(MAX_GRANT_BYTES);
+        assert!(matches!(sign(&key, &largest), Err(SignError::TooLarge)));
+        let json = serde_json::to_vec(&largest).unwrap();
+        let token = ghostrack_grant::seal(&key, DOMAIN, &json, usize::MAX).unwrap();
+        assert_eq!(verify(&token, keys, now), Err(GrantError::Malformed));
     }
 
     #[test]
@@ -305,9 +300,9 @@ mod tests {
         let key_id = Uuid::now_v7();
         let keys = |id: Uuid| (id == key_id).then(|| key.verifying_key());
         let now = Utc::now();
-        let mut empty = grant(key_id, now + chrono::TimeDelta::minutes(10));
-        empty.artifacts.clear();
-        let token = sign(&key, &empty).unwrap();
+        let mut unnamed = grant(key_id, now + chrono::TimeDelta::minutes(10));
+        unnamed.artifact.cid.clear();
+        let token = sign(&key, &unnamed).unwrap();
         assert_eq!(verify(&token, keys, now), Err(GrantError::Malformed));
         let json = serde_json::to_vec(&serde_json::json!({ "key_id": key_id })).unwrap();
         let token = ghostrack_grant::seal(&key, DOMAIN, &json, MAX_GRANT_BYTES).unwrap();
@@ -315,17 +310,31 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_names_each_cid_once_with_its_kind() {
-        let key_id = Uuid::now_v7();
-        let mut twice = grant(key_id, Utc::now());
-        twice.artifacts.push(twice.artifacts[0].clone());
-        assert!(!twice.well_formed());
-        let mut wrong_kind = grant(key_id, Utc::now());
-        wrong_kind.artifacts[0].kind = Kind::Collection;
-        assert!(!wrong_kind.well_formed());
-        let mut empty = grant(key_id, Utc::now());
-        empty.artifacts.clear();
-        assert!(!empty.well_formed());
-        assert!(grant(key_id, Utc::now()).well_formed());
+    fn an_artifact_is_a_canonical_cid_of_its_kind_with_a_size_and_a_name() {
+        let valid = grant(Uuid::now_v7(), Utc::now());
+        assert!(valid.well_formed());
+        let with = |change: fn(&mut GrantArtifact)| {
+            let mut artifact = valid.artifact.clone();
+            change(&mut artifact);
+            artifact.well_formed()
+        };
+        assert!(with(|artifact| artifact.name = "n".repeat(MAX_NAME_BYTES)));
+        assert!(with(|artifact| artifact.bytes = i64::MAX.unsigned_abs()));
+        assert!(!with(|artifact| artifact.kind = Kind::Collection));
+        assert!(!with(|artifact| artifact.cid.make_ascii_uppercase()));
+        assert!(!with(
+            |artifact| artifact.bytes = i64::MAX.unsigned_abs() + 1
+        ));
+        assert!(!with(
+            |artifact| artifact.name = "n".repeat(MAX_NAME_BYTES + 1)
+        ));
+        for name in ["a\0", "a\r", "a\n"] {
+            let mut artifact = valid.artifact.clone();
+            artifact.name = name.into();
+            assert!(!artifact.well_formed(), "{name:?}");
+        }
+        let mut other_version = valid;
+        other_version.v = 2;
+        assert!(!other_version.well_formed());
     }
 }

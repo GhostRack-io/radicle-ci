@@ -846,7 +846,7 @@ fn plain(api: &Arc<FakeApi>, name: &'static str, limit: u64) -> Setup<'static> {
     }
 }
 
-/// A grant key the fake backend serves, and a grant for `artifacts`.
+/// A grant key the fake backend serves.
 fn grant_key(api: &FakeApi) -> (Uuid, SigningKey) {
     let key = SigningKey::from_bytes(&[3; 32]);
     let key_id = Uuid::from_u128(77);
@@ -857,27 +857,39 @@ fn grant_key(api: &FakeApi) -> (Uuid, SigningKey) {
     (key_id, key)
 }
 
-fn grant(api: &FakeApi, artifacts: Vec<GrantArtifact>, life: TimeDelta) -> (Uuid, String) {
+/// A grant for `artifact`: its ID and its authorization.
+fn grant(api: &FakeApi, artifact: GrantArtifact, life: TimeDelta) -> (Uuid, String) {
+    let (grant_id, mut authorizations) = grant_of_several(api, vec![artifact], life);
+    (grant_id, authorizations.remove(0))
+}
+
+/// A grant for `artifacts`: its ID and each one's own authorization.
+fn grant_of_several(
+    api: &FakeApi,
+    artifacts: Vec<GrantArtifact>,
+    life: TimeDelta,
+) -> (Uuid, Vec<String>) {
     let (key_id, key) = grant_key(api);
-    let grant = Grant {
-        v: grants::VERSION,
-        grant_id: Uuid::now_v7(),
-        key_id,
-        account: Some(Uuid::from_u128(5)),
-        rid: None,
-        commit: None,
-        expires_at: Utc::now() + life,
-        artifacts: artifacts.clone(),
-    };
-    api.state
-        .lock()
-        .unwrap()
-        .grants
-        .insert(grant.grant_id, artifacts);
-    (
-        grant.grant_id,
-        format!("Grant {}", grants::sign(&key, &grant).unwrap()),
-    )
+    let grant_id = Uuid::now_v7();
+    let expires_at = Utc::now() + life;
+    let authorizations = artifacts
+        .iter()
+        .map(|artifact| {
+            let grant = Grant {
+                v: grants::VERSION,
+                grant_id,
+                key_id,
+                account: Some(Uuid::from_u128(5)),
+                rid: None,
+                commit: None,
+                expires_at,
+                artifact: artifact.clone(),
+            };
+            format!("Grant {}", grants::sign(&key, &grant).unwrap())
+        })
+        .collect();
+    api.state.lock().unwrap().grants.insert(grant_id, artifacts);
+    (grant_id, authorizations)
 }
 
 fn blob_artifact(data: &[u8]) -> GrantArtifact {
@@ -1240,7 +1252,7 @@ async fn uploads_are_refused_without_a_valid_unused_grant_for_the_exact_bytes() 
     let artifact = blob_artifact(&data);
     let cid = artifact.cid.clone();
     // Expired.
-    let (_, expired) = grant(&api, vec![artifact.clone()], TimeDelta::seconds(-1));
+    let (_, expired) = grant(&api, artifact.clone(), TimeDelta::seconds(-1));
     assert_eq!(
         upload(&a, &cid, &expired, data.clone()).await,
         (StatusCode::UNAUTHORIZED, "grant_expired".into())
@@ -1256,7 +1268,7 @@ async fn uploads_are_refused_without_a_valid_unused_grant_for_the_exact_bytes() 
             rid: None,
             commit: None,
             expires_at: Utc::now() + TimeDelta::minutes(5),
-            artifacts: vec![artifact.clone()],
+            artifact: artifact.clone(),
         };
         format!("Grant {}", grants::sign(&key, &grant).unwrap())
     };
@@ -1271,7 +1283,7 @@ async fn uploads_are_refused_without_a_valid_unused_grant_for_the_exact_bytes() 
     );
     // The wrong CID: one the grant does not name, and bytes that are not
     // the named CID's.
-    let (_, valid) = grant(&api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (_, valid) = grant(&api, artifact.clone(), TimeDelta::minutes(5));
     let other = cid_text(Kind::Blob, &[1; 32]);
     assert_eq!(
         upload(&a, &other, &valid, data.clone()).await,
@@ -1310,7 +1322,7 @@ async fn uploads_are_refused_without_a_valid_unused_grant_for_the_exact_bytes() 
     assert_eq!(a.node.local.catalog.queued().unwrap().len(), queued);
     // Another grant's upload of a CID the node has is taken without
     // storing it twice.
-    let (second, again) = grant(&api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (second, again) = grant(&api, artifact.clone(), TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &cid, &again, data.clone()).await.0,
         StatusCode::CREATED
@@ -1338,6 +1350,46 @@ async fn uploads_are_refused_without_a_valid_unused_grant_for_the_exact_bytes() 
     assert!(!a.node.local.is_local(&cid).unwrap());
 }
 
+/// Each token of a grant brings its own artifact and no other of the grant.
+#[tokio::test]
+async fn a_grants_tokens_each_bring_their_own_artifact_only() {
+    let api = Arc::new(FakeApi::default());
+    grant_key(&api);
+    let a = node(plain(&api, "a", 1 << 30)).await;
+    let files = [bytes_of(31, 50_000), bytes_of(32, 60_000)];
+    let artifacts: Vec<GrantArtifact> = files.iter().map(|data| blob_artifact(data)).collect();
+    let cids: Vec<String> = artifacts.iter().map(|a| a.cid.clone()).collect();
+    let (grant_id, tokens) = grant_of_several(&api, artifacts, TimeDelta::minutes(5));
+    for (own, other) in [(0, 1), (1, 0)] {
+        assert_eq!(
+            upload(&a, &cids[own], &tokens[other], files[own].clone()).await,
+            (StatusCode::FORBIDDEN, "cid_not_granted".into())
+        );
+        // The second is a retry after a lost answer.
+        for _ in 0..2 {
+            assert_eq!(
+                upload(&a, &cids[own], &tokens[own], files[own].clone())
+                    .await
+                    .0,
+                StatusCode::CREATED
+            );
+        }
+    }
+    let jobs = a.node.local.catalog.queued().unwrap();
+    for cid in cids {
+        assert_eq!(
+            jobs.iter()
+                .filter(|job| **job
+                    == Job::Complete {
+                        grant_id,
+                        cid: cid.clone()
+                    })
+                .count(),
+            1
+        );
+    }
+}
+
 #[tokio::test]
 async fn grants_verify_offline_from_the_cached_keys() {
     let api = Arc::new(FakeApi::default());
@@ -1349,7 +1401,7 @@ async fn grants_verify_offline_from_the_cached_keys() {
     api.down.store(true, Ordering::SeqCst);
     let data = bytes_of(5, 3_000);
     let artifact = blob_artifact(&data);
-    let (_, valid) = grant(&api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (_, valid) = grant(&api, artifact.clone(), TimeDelta::minutes(5));
     let (status, _, body) = send(
         &a.router,
         Method::PUT,
@@ -1442,7 +1494,7 @@ async fn a_collections_tar_has_the_cid_of_its_directory() {
     let computed = ghostrack_artifact_cid::compute(dir.path()).unwrap();
     let artifact = collection_artifact(&members);
     assert_eq!(artifact.cid, computed.cid);
-    let (_, valid) = grant(&api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (_, valid) = grant(&api, artifact.clone(), TimeDelta::minutes(5));
     let mut sorted = members;
     sorted.sort_by(|a, b| a.0.cmp(b.0));
     assert_eq!(
@@ -1561,7 +1613,7 @@ async fn done_is_written_last_and_deleted_first_and_a_partial_copy_is_never_read
     // A collection: every member, the metadata and the root, then done.
     let members: [(&str, &[u8]); 2] = [("x", b"xx"), ("y/z", b"zz")];
     let artifact = collection_artifact(&members);
-    let (_, valid) = grant(&api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (_, valid) = grant(&api, artifact.clone(), TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &artifact.cid, &valid, tar_of(&members)).await.0,
         StatusCode::CREATED
@@ -1934,7 +1986,7 @@ async fn a_full_store_mid_copy_lets_the_members_in_flight_finish_and_writes_no_d
 /// Upload `data` to `node` under a fresh grant.
 async fn uploaded(api: &FakeApi, node: &TestNode, data: &[u8]) -> String {
     let artifact = blob_artifact(data);
-    let (_, valid) = grant(api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (_, valid) = grant(api, artifact.clone(), TimeDelta::minutes(5));
     assert_eq!(
         upload(node, &artifact.cid, &valid, data.to_vec()).await.0,
         StatusCode::CREATED
@@ -2302,7 +2354,7 @@ async fn a_backing_write_streams_from_the_store_and_stages_nothing() {
     let blob = put(&a.node.local, &data, false, Utc::now()).await;
     let members: [(&str, &[u8]); 2] = [("m", b"mm"), ("n/o", b"oo")];
     let artifact = collection_artifact(&members);
-    let (_, valid) = grant(&api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (_, valid) = grant(&api, artifact.clone(), TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &artifact.cid, &valid, tar_of(&members)).await.0,
         StatusCode::CREATED
@@ -2774,7 +2826,7 @@ async fn an_upload_the_backend_never_admits_stops_waiting_to_be_persisted() {
     // While its completion is queued, the persist waits for it.
     let data = bytes_of(19, 4_000);
     let artifact = blob_artifact(&data);
-    let (grant_id, valid) = grant(&api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (grant_id, valid) = grant(&api, artifact.clone(), TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &artifact.cid, &valid, data.clone()).await.0,
         StatusCode::CREATED
@@ -2858,18 +2910,16 @@ async fn an_upload_with_a_pause_and_the_largest_grant_is_taken() {
     let a = node(plain(&api, "a", 1 << 30)).await;
     let (address, _stop) = listening(a.router.clone(), super::listener_limits(256)).await;
     let data = bytes_of(21, 200_000);
-    let mut artifacts = vec![blob_artifact(&data)];
-    artifacts.extend((1..=20).map(|seed| GrantArtifact {
-        cid: cid_text(Kind::Blob, &[seed; 32]),
-        kind: Kind::Blob,
-        bytes: 1,
-        name: "n".repeat(24),
-    }));
-    let cid = artifacts[0].cid.clone();
-    let (_, authorization) = grant(&api, artifacts, TimeDelta::minutes(5));
+    // JSON writes a control character in six bytes.
+    let artifact = GrantArtifact {
+        name: "\u{1}".repeat(grants::MAX_NAME_BYTES),
+        ..blob_artifact(&data)
+    };
+    let cid = artifact.cid.clone();
+    let (_, authorization) = grant(&api, artifact, TimeDelta::minutes(5));
     a.node.refresh_keys().await.unwrap();
     assert!(
-        (3_900..=grants::MAX_HEADER_VALUE_BYTES).contains(&authorization.len()),
+        (2_500..=grants::MAX_HEADER_VALUE_BYTES).contains(&authorization.len()),
         "{}",
         authorization.len()
     );
@@ -3022,7 +3072,7 @@ async fn sftp_node(
 
 async fn upload_collection(api: &FakeApi, node: &TestNode, members: &[(&str, &[u8])]) -> String {
     let artifact = collection_artifact(members);
-    let (_, valid) = grant(api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (_, valid) = grant(api, artifact.clone(), TimeDelta::minutes(5));
     assert_eq!(
         upload(node, &artifact.cid, &valid, tar_of(members)).await.0,
         StatusCode::CREATED
@@ -5026,7 +5076,7 @@ async fn the_public_listener_serves_only_downloads() {
     let (status, _, body) = send(&a.public, Method::GET, "/healthz", &[], vec![]).await;
     assert_eq!((status, body.as_slice()), (StatusCode::OK, &b"ok"[..]));
     let artifact = blob_artifact(&data);
-    let (_, valid) = grant(&api, vec![artifact], TimeDelta::minutes(5));
+    let (_, valid) = grant(&api, artifact, TimeDelta::minutes(5));
     for (method, path, headers) in [
         (
             Method::PUT,
@@ -5375,7 +5425,7 @@ async fn an_upload_answers_once_staged_and_the_import_installs_it_after() {
     let data = bytes_of(61, 64 << 20);
     let artifact = blob_artifact(&data);
     let cid = artifact.cid.clone();
-    let (grant_id, valid) = grant(&api, vec![artifact], TimeDelta::minutes(5));
+    let (grant_id, valid) = grant(&api, artifact, TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &cid, &valid, data.clone()).await,
         (StatusCode::CREATED, String::new())
@@ -5406,7 +5456,7 @@ async fn a_collection_answers_once_staged_with_its_file_list_after_the_import() 
     let members: [(&str, &[u8]); 3] = [("x", b"xx"), ("dir/y", b"yyy"), ("z", b"")];
     let artifact = collection_artifact(&members);
     let cid = artifact.cid.clone();
-    let (grant_id, valid) = grant(&api, vec![artifact], TimeDelta::minutes(5));
+    let (grant_id, valid) = grant(&api, artifact, TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &cid, &valid, tar_of(&members)).await.0,
         StatusCode::CREATED
@@ -5445,7 +5495,7 @@ async fn a_staged_upload_survives_a_stop_and_is_imported_once_after() {
     let data = bytes_of(62, 300_000);
     let artifact = blob_artifact(&data);
     let cid = artifact.cid.clone();
-    let (grant_id, valid) = grant(&api, vec![artifact], TimeDelta::minutes(5));
+    let (grant_id, valid) = grant(&api, artifact, TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &cid, &valid, data.clone()).await.0,
         StatusCode::CREATED
@@ -5597,8 +5647,8 @@ async fn a_staged_cid_answers_its_grant_again_and_another_grant_busy() {
     let data = bytes_of(63, 50_000);
     let artifact = blob_artifact(&data);
     let cid = artifact.cid.clone();
-    let (first, valid) = grant(&api, vec![artifact.clone()], TimeDelta::minutes(5));
-    let (second, other) = grant(&api, vec![artifact], TimeDelta::minutes(5));
+    let (first, valid) = grant(&api, artifact.clone(), TimeDelta::minutes(5));
+    let (second, other) = grant(&api, artifact, TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &cid, &valid, data.clone()).await.0,
         StatusCode::CREATED
@@ -5638,7 +5688,7 @@ async fn staged_bytes_count_until_installed() {
     // A second upload does not fit beside the staged one: nothing can be
     // evicted.
     let artifact = blob_artifact(&second);
-    let (_, valid) = grant(&api, vec![artifact.clone()], TimeDelta::minutes(5));
+    let (_, valid) = grant(&api, artifact.clone(), TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &artifact.cid, &valid, second.clone()).await,
         (
@@ -5681,7 +5731,7 @@ async fn a_failed_import_keeps_its_row_and_the_next_attempt_installs_it() {
     let data = bytes_of(67, 30_000);
     let artifact = blob_artifact(&data);
     let cid = artifact.cid.clone();
-    let (grant_id, valid) = grant(&api, vec![artifact], TimeDelta::minutes(5));
+    let (grant_id, valid) = grant(&api, artifact, TimeDelta::minutes(5));
     assert_eq!(
         upload(&a, &cid, &valid, data.clone()).await.0,
         StatusCode::CREATED
@@ -5712,7 +5762,7 @@ async fn a_collection_iroh_blobs_would_store_under_another_root_fails_before_its
     let members: [(&str, &[u8]); 2] = [("x", b"xx"), ("y", b"yyy")];
     let artifact = collection_artifact(&members);
     let cid = artifact.cid.clone();
-    let (_, valid) = grant(&api, vec![artifact], TimeDelta::minutes(5));
+    let (_, valid) = grant(&api, artifact, TimeDelta::minutes(5));
     a.node.iroh_encoding_differs.store(true, Ordering::SeqCst);
     assert_eq!(
         upload(&a, &cid, &valid, tar_of(&members)).await,
