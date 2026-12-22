@@ -2860,17 +2860,17 @@ async fn an_upload_with_a_pause_and_the_largest_grant_is_taken() {
     let (address, _stop) = listening(a.router.clone(), super::listener_limits(256)).await;
     let data = bytes_of(21, 200_000);
     let mut artifacts = vec![blob_artifact(&data)];
-    artifacts.extend((1..=u8::MAX).map(|seed| GrantArtifact {
+    artifacts.extend((1..=20).map(|seed| GrantArtifact {
         cid: cid_text(Kind::Blob, &[seed; 32]),
         kind: Kind::Blob,
         bytes: 1,
-        name: "n".repeat(70),
+        name: "n".repeat(24),
     }));
     let cid = artifacts[0].cid.clone();
     let (_, authorization) = grant(&api, artifacts, TimeDelta::minutes(5));
     a.node.refresh_keys().await.unwrap();
     assert!(
-        (58 * 1024..=60 * 1024).contains(&authorization.len()),
+        (3_900..=grants::MAX_HEADER_VALUE_BYTES).contains(&authorization.len()),
         "{}",
         authorization.len()
     );

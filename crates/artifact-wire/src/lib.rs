@@ -19,7 +19,8 @@ pub const MAX_SYNC_REPORT: usize = 1_000;
 pub const MAX_IPFS_REPORT: usize = 1_000;
 /// The most CIDs one `GET /deletions` lists.
 pub const MAX_DELETIONS: usize = 1_000;
-/// The most artifacts one grant admits.
+/// The most artifacts one grant admits, when their CIDs and names also fit
+/// its token ([`grants::MAX_GRANT_BYTES`]).
 pub const MAX_GRANT_ARTIFACTS: usize = 256;
 
 /// The error codes of the node API.

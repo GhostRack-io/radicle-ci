@@ -20,9 +20,12 @@ use crate::{GrantKey, Kind, MAX_GRANT_ARTIFACTS, parse_cid};
 pub const VERSION: u32 = 1;
 /// What an upload grant's signature covers before its JSON.
 const DOMAIN: &[u8] = b"ghostrack:artifact:upload:v1\0";
-/// The most bytes of a grant's token: it travels in a header, and the HTTP
-/// proxy and the node read request heads of at most 64 KiB.
-pub const MAX_GRANT_BYTES: usize = 60 * 1024;
+/// The most bytes of one header value the HTTP proxy before the nodes
+/// passes on: it answers a longer one with 431, and no node sees the request.
+pub const MAX_HEADER_VALUE_BYTES: usize = 4096;
+/// The most bytes of a grant's token: `Grant ` and the token are one
+/// `Authorization` value.
+pub const MAX_GRANT_BYTES: usize = MAX_HEADER_VALUE_BYTES - "Grant ".len();
 /// The most bytes of an artifact's name.
 pub const MAX_NAME_BYTES: usize = 255;
 
@@ -263,33 +266,37 @@ mod tests {
     }
 
     #[test]
-    fn a_token_fits_a_request_head_or_is_neither_signed_nor_read() {
+    fn a_token_fits_one_header_value_or_is_neither_signed_nor_read() {
         let key = SigningKey::from_bytes(&[9; 32]);
         let key_id = Uuid::now_v7();
         let keys = |id: Uuid| (id == key_id).then(|| key.verifying_key());
         let now = Utc::now();
-        let of = |name: usize| {
+        let of = |artifacts: u8, name: usize| {
             let mut grant = grant(key_id, now + chrono::TimeDelta::minutes(10));
-            grant.artifacts = (0..=u8::MAX)
+            grant.rid = Some(format!("rad:z{}", "3".repeat(28)));
+            grant.commit = Some("a".repeat(40));
+            grant.artifacts = (0..artifacts)
                 .map(|seed| GrantArtifact {
                     cid: cid_text(Kind::Blob, &[seed; 32]),
                     kind: Kind::Blob,
-                    bytes: 1 << 40,
+                    bytes: 1 << 20,
                     name: "n".repeat(name),
                 })
                 .collect();
             assert!(grant.well_formed());
             grant
         };
-        let fits = of(48);
-        let token = sign(&key, &fits).unwrap();
-        assert!(token.len() <= MAX_GRANT_BYTES);
-        assert_eq!(verify(&token, keys, now), Ok(fits));
-        let large = of(MAX_NAME_BYTES);
-        assert!(matches!(sign(&key, &large), Err(SignError::TooLarge)));
-        let json = serde_json::to_vec(&large).unwrap();
-        let token = ghostrack_grant::seal(&key, DOMAIN, &json, usize::MAX).unwrap();
-        assert_eq!(verify(&token, keys, now), Err(GrantError::Malformed));
+        for fits in [of(20, 20), of(7, MAX_NAME_BYTES)] {
+            let token = sign(&key, &fits).unwrap();
+            assert!(format!("Grant {token}").len() <= 4096);
+            assert_eq!(verify(&token, keys, now), Ok(fits));
+        }
+        for large in [of(u8::MAX, 1), of(21, 20), of(8, MAX_NAME_BYTES)] {
+            assert!(matches!(sign(&key, &large), Err(SignError::TooLarge)));
+            let json = serde_json::to_vec(&large).unwrap();
+            let token = ghostrack_grant::seal(&key, DOMAIN, &json, usize::MAX).unwrap();
+            assert_eq!(verify(&token, keys, now), Err(GrantError::Malformed));
+        }
     }
 
     #[test]
