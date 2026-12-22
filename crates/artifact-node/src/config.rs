@@ -66,7 +66,8 @@ pub struct Config {
     /// The node's Ed25519 secret (64 hexadecimal digits, mode 0600): its
     /// iroh endpoint ID. Made here once when the file is missing.
     pub node_key_file: PathBuf,
-    /// The node's own plain HTTP listener, behind its own proxy route: pings, uploads and downloads that never redirect.
+    /// The node's own plain HTTP listener, behind its own proxy route: pings,
+    /// uploads and downloads that never redirect.
     pub listen: SocketAddr,
     /// The UDP port of the iroh endpoint.
     pub iroh_port: u16,

@@ -14,8 +14,9 @@
 //! keeps it: readers can serve it while the rest arrives, and bytes that
 //! do not match are never kept. Nothing is staged on the local disk.
 //!
-//! A collection's members are written and read [`COPIES`] at a time: an SFTP store takes seconds per `fsync`, and one member at a
-//! time made a copy of many small files take minutes.
+//! A collection's members are written and read [`COPIES`] at a time: an SFTP
+//! store takes seconds per `fsync`, and one member at a time made a copy of
+//! many small files take minutes.
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;

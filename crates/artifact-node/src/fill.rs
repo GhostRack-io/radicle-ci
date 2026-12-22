@@ -1,7 +1,7 @@
-//! A miss filled as its own task, which readers stream from while it runs. Only CIDs the backend admitted are filled (`GET
-//! /objects/{cid}`, kept for 10 minutes, a CID it does not know for a
-//! minute; while the backend is down only the own backing store is
-//! tried), from:
+//! A miss filled as its own task, which readers stream from while it runs.
+//! Only CIDs the backend admitted are filled (`GET /objects/{cid}`, kept for
+//! 10 minutes, a CID it does not know for a minute; while the backend is down
+//! only the own backing store is tried), from:
 //!
 //! 1. the own backing store, when `v1/<cid>/done` is there
 //! 2. the nodes of the own store holding it locally, over iroh-blobs

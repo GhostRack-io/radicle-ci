@@ -15,14 +15,14 @@
 //! trips: a channel a call leaves without error serves the next call, and a
 //! path's components are checked with their LSTATs in flight together.
 //!
-//! A transfer holds its channel to its end: a write through its upload and
-//! its `fsync` (seconds on a busy server), a read through its download,
-//! minutes for a large member. So writes and the members no reader asked
-//! for ([`Lane::Bulk`]) take at most [`BULK`] of the [`CHANNELS`] together,
-//! and a reader's calls (`done`, the roots, its member or blob) are never
-//! all held up by bulk transfers: one channel stays theirs. A freed channel goes to the calls waiting
-//! for one, a reader's among them, before the next bulk transfer queues
-//! for it.
+//! A transfer holds its channel to its end: a write through its upload and its
+//! `fsync` (seconds on a busy server), a read through its download, minutes
+//! for a large member. So writes and the members no reader asked for
+//! ([`Lane::Bulk`]) take at most [`BULK`] of the [`CHANNELS`] together, and a
+//! reader's calls (`done`, the roots, its member or blob) are never all held
+//! up by bulk transfers: one channel stays theirs. A freed channel goes to the
+//! calls waiting for one, a reader's among them, before the next bulk transfer
+//! queues for it.
 use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;

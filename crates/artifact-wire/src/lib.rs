@@ -142,7 +142,8 @@ pub struct Heartbeat {
     pub local: Usage,
     #[serde(default)]
     pub backing: Option<Usage>,
-    /// The libp2p peer ID of the node's IPFS host while it runs; none clears it.
+    /// The libp2p peer ID of the node's IPFS host while it runs; none clears
+    /// it.
     #[serde(default)]
     pub ipfs_peer_id: Option<String>,
 }

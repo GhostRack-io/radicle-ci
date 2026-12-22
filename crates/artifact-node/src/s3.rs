@@ -20,8 +20,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_mins(30);
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 /// The most bytes of an error or listing answer.
 const MAX_SMALL_ANSWER: usize = 4 << 20;
-/// The S3 error codes that say the store has no room; some providers
-/// answer a full store with one of them, and S3 servers that know HTTP 507 use it.
+/// The S3 error codes that say the store has no room; some providers answer a
+/// full store with one of them, and S3 servers that know HTTP 507 use it.
 const FULL_CODES: [&str; 5] = [
     "QuotaExceeded",
     "StorageQuotaExceeded",

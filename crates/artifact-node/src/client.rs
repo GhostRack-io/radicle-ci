@@ -131,8 +131,9 @@ impl Api<'_> {
         .map(drop)
     }
 
-    /// Published CIDs to sync, at most `limit`, after a page's `next`. A cursor that is not the backend's plain form is not
-    /// sent: the call answers as at the end.
+    /// Published CIDs to sync, at most `limit`, after a page's `next`. A cursor
+    /// that is not the backend's plain form is not sent: the call answers as at
+    /// the end.
     pub async fn sync_wants(&self, limit: usize, after: Option<&str>) -> Result<Wants, CallError> {
         let path = match after {
             None => format!("/sync/wants?limit={limit}"),

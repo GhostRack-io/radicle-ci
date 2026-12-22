@@ -1,8 +1,8 @@
-//! The IPFS index: each local entry as a `UnixFS` DAG of the
-//! `unixfs-v1-2025` profile ([`ghostrack_unixfs`]), so that
-//! [`super::bitswap`] can serve its blocks. A raw leaf is never copied: its row names the
-//! iroh blob and the range that hold it. Interior, directory and shard
-//! nodes are kept in the catalog.
+//! The IPFS index: each local entry as a `UnixFS` DAG of the `unixfs-v1-2025`
+//! profile ([`ghostrack_unixfs`]), so that [`super::bitswap`] can serve its
+//! blocks. A raw leaf is never copied: its row names the iroh blob and the
+//! range that hold it. Interior, directory and shard nodes are kept in the
+//! catalog.
 //!
 //! One task indexes the entries one at a time, oldest first, after their
 //! install, on no answer path. It holds a reader of the entry while it

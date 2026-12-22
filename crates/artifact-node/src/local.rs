@@ -304,8 +304,9 @@ CREATE INDEX IF NOT EXISTS ipfs_blocks_cid ON ipfs_blocks (cid);
 CREATE INDEX IF NOT EXISTS queue_cid ON queue (cid);
 ";
 
-/// Make the catalog's schema [`CATALOG_VERSION`]: a new file, or one
-/// of version 1 (which has no version), 2 or 3, is brought up in one transaction, its rows kept.
+/// Make the catalog's schema [`CATALOG_VERSION`]: a new file, or one of
+/// version 1 (which has no version), 2 or 3, is brought up in one transaction,
+/// its rows kept.
 fn migrate(connection: &Connection) -> Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     anyhow::ensure!(
@@ -866,7 +867,8 @@ impl Catalog {
         Ok(())
     }
 
-    /// Up to `limit` local entries with no IPFS index yet, oldest first; never one marked unindexable.
+    /// Up to `limit` local entries with no IPFS index yet, oldest first; never
+    /// one marked unindexable.
     ///
     /// # Errors
     /// A database failure.
@@ -1823,7 +1825,8 @@ impl Local {
             if readers.contains_key(cid) {
                 return Ok(Deletion::Read);
             }
-            // A staged upload is a grant bringing it again too: its import installs it.
+            // A staged upload is a grant bringing it again too: its import
+            // installs it.
             if self.catalog.completion_queued(cid)? || self.catalog.staged_by(cid)?.is_some() {
                 return Ok(Deletion::Published);
             }
