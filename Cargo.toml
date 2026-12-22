@@ -1,5 +1,12 @@
 [workspace]
-members = ["adapter", "crates/ci-source-node", "crates/node-wire"]
+members = [
+    "adapter",
+    "crates/artifact-node",
+    "crates/artifact-wire",
+    "crates/ci-source-node",
+    "crates/node-wire",
+]
+exclude = ["tools/radiroh-probe", "vendor/libp2p-swarm-0.48.0"]
 resolver = "3"
 
 [workspace.package]
@@ -11,25 +18,70 @@ rust-version = "1.97"
 [workspace.dependencies]
 anyhow = "1.0.102"
 axum = "0.8.9"
+base64 = "0.22.1"
+# The artifact node: BLAKE3 of blobs and of iroh collections.
+blake3 = "1.8.9"
 bs58 = "0.5.1"
+bytes = "1.11.1"
 chrono = { version = "0.4.44", features = ["serde"] }
 clap = { version = "4.5.60", features = ["derive"] }
 ed25519-dalek = "2.2.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+# Radicle Artifact CIDs, as the CLI computes them.
+ghostrack-artifact-cid = { git = "https://github.com/GhostRack-io/ghost-cli", rev = "36fe4b80d1b5ae4e249826ccc77c8c3eb9460eca" }
+ghostrack-artifact-wire = { path = "crates/artifact-wire" }
 # The CLI's shared API types, for its flake reference checks.
 ghostrack-client-api = { git = "https://github.com/GhostRack-io/ghost-cli", rev = "36fe4b80d1b5ae4e249826ccc77c8c3eb9460eca" }
 ghostrack-ci-node-wire = { path = "crates/node-wire" }
+ghostrack-grant = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "9de30d2e671ef9bd23726e906c3a6908a0a7c16e" }
 ghostrack-node-listener = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "9de30d2e671ef9bd23726e906c3a6908a0a7c16e" }
+ghostrack-s3-signing = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "9de30d2e671ef9bd23726e906c3a6908a0a7c16e" }
+ghostrack-sftp = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "9de30d2e671ef9bd23726e906c3a6908a0a7c16e" }
 ghostrack-source-store = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "9de30d2e671ef9bd23726e906c3a6908a0a7c16e" }
+ghostrack-unixfs = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "9de30d2e671ef9bd23726e906c3a6908a0a7c16e" }
+# iroh-blobs' store and protocol. iroh 1.6.0 or later: GHSA-6c8f-xpqm-ff3v
+# (relay challenge entropy).
+iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs"] }
+iroh-blobs = { version = "=0.103.1", default-features = false, features = ["fs-store"] }
+# The artifact node's IPFS host: Bitswap serving and the Amino DHT. `rsa`
+# reads the RSA keys of older IPFS peers, among them most bootstrap peers.
+libp2p = { version = "=0.57.1", default-features = false, features = ["dns", "ed25519", "identify", "kad", "macros", "noise", "ping", "quic", "rsa", "tcp", "tokio", "yamux"] }
+libp2p-stream = "=0.5.0-alpha"
+maud = "0.27.0"
 nix = { version = "0.30.1", features = ["process", "signal"] }
+# The node keys' randomness.
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls", "stream"] }
+rusqlite = { version = "0.37.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"
+tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
+thiserror = "2.0.18"
 tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 toml = "0.9.8"
+tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+url = "2.5.8"
 uuid = { version = "1.24.1", features = ["serde", "v7"] }
+zeroize = "1.8.2"
+
+# The artifact node's IPFS host: libp2p 0.57 needs libp2p-swarm 0.48.0, whose
+# only release pins wasm-bindgen-futures to =0.4.58 for wasm targets, which
+# the locked 0.4.80 cannot meet. The vendored copy lifts only that pin
+# (vendor/libp2p-swarm-0.48.0/GHOSTRACK.md).
+[patch.crates-io]
+libp2p-swarm = { path = "vendor/libp2p-swarm-0.48.0" }
+
+# The UnixFS builder hashes every artifact once more, and the node's tests
+# hash 1 GiB fixtures: optimized in the dev and test builds.
+[profile.dev.package.ghostrack-unixfs]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

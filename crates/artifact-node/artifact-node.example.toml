@@ -1,0 +1,77 @@
+# A Radicle Artifact node (ghostrack-artifact-node). The backend takes the
+# node ID, name and store from the token; the settings below must match them.
+core_origin = "https://api.ghostrack.io"
+node_id = "01900000-0000-4000-8000-000000000001"
+name = "de-1"
+# Plain HTTP behind the node's own proxy route: pings, uploads, downloads.
+listen = "0.0.0.0:8081"
+# UDP: iroh-blobs, the node's radiroh:// location.
+iroh_port = 7843
+root = "/var/lib/ghostrack-artifact-node/data"
+
+# Secret files must be mode 0600, or credentials systemd hands the unit
+# (LoadCredential). The node token is unpadded base64url. The node key is the
+# node's Ed25519 secret, 64 hexadecimal digits, made here on the first
+# start: its iroh endpoint ID stays the same across restarts.
+token_file = "/run/credentials/ghostrack-artifact-node.service/token"
+node_key_file = "/var/lib/ghostrack-artifact-node/node.key"
+
+# Upstream rad-artifact's relays and pkarr servers when left out; an empty
+# list turns them off.
+# iroh_relays = ["eu-1.relay.iroh.radicle.garden"]
+# iroh_pkarr_urls = ["https://dns.iroh.radicle.garden/pkarr"]
+
+[local]
+# Content, iroh outboards and uploads being staged. The oldest data goes
+# first when it is full.
+limit_bytes = 107374182400
+
+# Optional: a backing store. Nodes naming the same store_id share it.
+[backing]
+store_id = "01900000-0000-4000-8000-000000000002"
+kind = "s3"
+endpoint = "https://storage.example.net"
+bucket = "ghostrack-artifacts"
+region = "de"
+prefix = "artifacts"
+# TOML with access_key and secret_key.
+credentials_file = "/run/credentials/ghostrack-artifact-node.service/s3.toml"
+# Optional: the most bytes this node keeps in the store.
+limit_bytes = 1099511627776
+# Or an SFTP server's work directory, which must exist. It replaces the S3
+# fields and keeps store_id and limit_bytes:
+# kind = "sftp"
+# host = "sftp.example.net"
+# port = 22
+# user = "artifacts"
+# # An unencrypted OpenSSH Ed25519 or RSA key.
+# private_key_file = "/run/credentials/ghostrack-artifact-node.service/sftp.key"
+# host_key_sha256 = "SHA256:…"
+# directory = "/srv/artifacts"
+# prefix = "artifacts"
+
+# Optional: the shared download domain. Plain HTTP for the platform's HTTP
+# proxy in HTTPS mode, which holds the domain's certificate; it serves GET
+# and HEAD /<cid>/<name> and /<cid>/.
+[public]
+listen = "0.0.0.0:8080"
+
+# Optional: IPFS. Each local artifact is indexed as a UnixFS DAG and served
+# over Bitswap, and its root is provided on the Amino DHT. The port takes TCP
+# and UDP (QUIC); announce lists the addresses peers dial, with the forwarded
+# external port, 1 to 8 of them.
+# [ipfs]
+# port = 4001
+# announce = ["/ip4/203.0.113.9/tcp/4001", "/ip4/203.0.113.9/udp/4001/quic-v1"]
+# The host's key, made here on the first start; in the root when left out.
+# key_file = "/var/lib/ghostrack-artifact-node/ipfs.key"
+# The defaults: Kubo's Amino bootstrap peers and these limits.
+# bootstrap = ["/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN"]
+# max_connections = 256
+# max_sends = 16
+
+[limits]
+max_uploads = 4
+max_object_bytes = 17179869184
+max_fills = 4
+max_readers = 256

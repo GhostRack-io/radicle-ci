@@ -1,0 +1,22 @@
+[package]
+name = "radiroh-probe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# The interop probe of the artifact node's tests: upstream rad-artifact 0.23.3's iroh stack
+# (iroh and iroh-blobs at the versions its lock uses, and in Cargo.lock
+# iroh-base, iroh-relay, iroh-dns and noq at its lock's too) fetching from
+# our artifact node, and upstream's `radiroh://` form of an endpoint key. Its
+# own crate, outside the workspace, so the node keeps its own iroh; the
+# empty table stops cargo from looking for a workspace above it.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+iroh = "=1.4.1"
+iroh-blobs = "=0.103.1"
+radicle-artifact-core = "=0.23.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+url = "2.5"

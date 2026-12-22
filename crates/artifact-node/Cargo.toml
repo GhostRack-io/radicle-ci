@@ -1,0 +1,55 @@
+[package]
+name = "ghostrack-artifact-node"
+version = "0.1.0"
+description = "A Radicle Artifact node: a local cache before an optional backing store, served over HTTP, iroh and IPFS"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+ghostrack-artifact-cid.workspace = true
+ghostrack-artifact-wire.workspace = true
+ghostrack-node-listener.workspace = true
+ghostrack-s3-signing.workspace = true
+ghostrack-sftp.workspace = true
+ghostrack-unixfs.workspace = true
+iroh.workspace = true
+iroh-blobs.workspace = true
+libp2p.workspace = true
+libp2p-stream.workspace = true
+maud.workspace = true
+rand_core.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The SFTP backing store's tests run its test server.
+ghostrack-sftp = { workspace = true, features = ["fixture"] }
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+
+[lints]
+workspace = true
