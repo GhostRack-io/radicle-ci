@@ -158,6 +158,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         .route("/remove/{id}", post(remove))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(state);
+    // Behind the HTTP proxy: its few ingress addresses are every peer.
+    let limits = ghostrack_node_listener::Limits::behind_proxy(config.readers);
     let public = TcpListener::bind(config.listen).await?;
     let local = UnixListener::bind(&config.control)?;
     tokio::spawn(async move {
@@ -174,7 +176,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     tokio::select! {
         result = axum::serve(local, control) => result?,
         result = ghostrack_node_listener::serve_plain(
-            "radicle-ci-source", public, ghostrack_node_listener::Limits::default(), read, stopped,
+            "radicle-ci-source", public, limits, read, stopped,
         ) => result?,
     }
     Ok(())
