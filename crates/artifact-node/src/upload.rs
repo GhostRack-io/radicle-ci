@@ -7,10 +7,10 @@
 //! `root/staging` (counted against the local limit while it lasts) and
 //! synced every [`STAGE_SYNC`] bytes, its size and CID checked as it
 //! arrives. On its last byte the staging directory moves to
-//! `root/imports/<cid>` and a `staged` row is committed, and
-//! the answer is 201: the platform's HTTP proxy cuts a connection that is
-//! silent for 10 s, so nothing after the last byte may take time that
-//! grows with the artifact. The answer says where the CID is served.
+//! `root/imports/<cid>` and a `staged` row is committed, and the answer is 201:
+//! the platform's HTTP proxy cuts a connection that is silent for 10 s, so
+//! nothing after the last byte may take time that grows with the artifact. The
+//! answer says where the CID is served.
 //!
 //! The [`importer`] then imports each staged upload into the store, oldest
 //! first, and installs it: the upload's record, its completion for the
@@ -560,8 +560,8 @@ pub fn parse_tar(
         }
     }
     // No name may be a directory of another: the walk never makes that, and
-    // no directory tree has it. Each of a name's directories
-    // is looked up, as `a.b` may sort between `a` and `a/b`.
+    // no directory tree has it. Each of a name's directories is looked up, as
+    // `a.b` may sort between `a` and `a/b`.
     for member in &members {
         let name = member.name.as_str();
         if name
@@ -821,12 +821,11 @@ struct Retry {
     warned: Option<Instant>,
 }
 
-/// The importer: one task, which imports the staged uploads
-/// one at a time, oldest first. It starts on those a stop left, and is
-/// woken by each upload staged. A failed import is tried again after
-/// [`IMPORT_RETRY`], doubling to an hour; files that do not match their
-/// CID are dropped. On a stop it finishes no import: the row stays for
-/// the next start.
+/// The importer: one task, which imports the staged uploads one at a time,
+/// oldest first. It starts on those a stop left, and is woken by each upload
+/// staged. A failed import is tried again after [`IMPORT_RETRY`], doubling to
+/// an hour; files that do not match their CID are dropped. On a stop it
+/// finishes no import: the row stays for the next start.
 pub async fn importer(node: Arc<Node>, mut stopped: watch::Receiver<bool>) {
     let mut retries: HashMap<String, Retry> = HashMap::new();
     loop {

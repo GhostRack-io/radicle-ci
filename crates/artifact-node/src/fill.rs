@@ -23,9 +23,9 @@
 //! progress ([`Progress`]) tells readers the content's size once known and
 //! how the fill ended; they serve the bytes the store verified meanwhile. A
 //! collection's `HashSeq` and metadata come first, then the member a
-//! request started the fill for, then the rest.
-//! A fill that switches from a bad backing copy to a peer keeps what
-//! verified: the peer fetch takes only what is missing.
+//! request started the fill for, then the rest. A fill that switches from a bad
+//! backing copy to a peer keeps what verified: the peer fetch takes only what
+//! is missing.
 //!
 //! The filled entry is stored now, reported as a local holding and, with a
 //! backing store, persisted (only `stored` is called when the store has
@@ -241,11 +241,10 @@ pub fn has_source(
         })
 }
 
-/// Where a miss the node has no source for is redirected: a
-/// peer on the store of a backing holder, other than the node's own,
-/// online when `peers` was fetched (`as_of`); the nearest by round trip,
-/// then by name. None while the node itself has a source
-/// ([`has_source`]).
+/// Where a miss the node has no source for is redirected: a peer on the store
+/// of a backing holder, other than the node's own, online when `peers` was
+/// fetched (`as_of`); the nearest by round trip, then by name. None while the
+/// node itself has a source ([`has_source`]).
 pub fn redirect_target<S: BuildHasher>(
     node_id: Uuid,
     own_store: Option<Uuid>,

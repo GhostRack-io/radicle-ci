@@ -11,14 +11,14 @@
 //!
 //! On the public listener only, a miss this node has no source for, or
 //! whose fill found none, is `302` to the same path on the proxy name of a
-//! node whose backing store holds the CID
-//! ([`fill::redirect`]). Before a fill this is decided from what the node
-//! has cached alone ([`fill::redirect_cached`]). The own listener never
-//! redirects, so a redirect never loops.
+//! node whose backing store holds the CID ([`fill::redirect`]). Before a fill
+//! this is decided from what the node has cached alone
+//! ([`fill::redirect_cached`]). The own listener never redirects, so a redirect
+//! never loops.
 //!
-//! A CID whose upload is staged and not yet imported is 503
-//! `filling` with `Retry-After` on both, before any fill or redirect: no
-//! other node holds it yet.
+//! A CID whose upload is staged and not yet imported is 503 `filling` with
+//! `Retry-After` on both, before any fill or redirect: no other node holds it
+//! yet.
 //!
 //! A single `Range` is served. A miss joins or starts the CID's fill
 //! ([`fill::start`]) and streams the bytes the store verified while the

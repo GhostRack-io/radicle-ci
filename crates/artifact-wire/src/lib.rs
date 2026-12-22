@@ -242,8 +242,8 @@ pub struct Want {
 }
 
 /// `GET /sync/wants?limit=N[&after=NEXT]`: at most [`MAX_WANTS`], newest
-/// publication first. `next`, when there may be more, asks for
-/// the page after this one.
+/// publication first. `next`, when there may be more, asks for the page after
+/// this one.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Wants {
     #[serde(default)]
@@ -277,8 +277,8 @@ pub struct IpfsReport {
     pub indexed: Vec<IpfsIndexed>,
 }
 
-/// `GET /deletions?limit=N`: CIDs the node holds that are
-/// released everywhere, for it to delete from both tiers.
+/// `GET /deletions?limit=N`: CIDs the node holds that are released everywhere,
+/// for it to delete from both tiers.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Deletions {
     #[serde(default)]

@@ -17,8 +17,7 @@ use ghostrack_artifact_wire::{
 
 /// The code a call under `/sync/`, or `/ipfs`, is refused with when the
 /// backend answers 404 without one: a backend too old to have
-/// the route. Other calls take such an answer as an outage,
-/// as before.
+/// the route. Other calls take such an answer as an outage, as before.
 pub const NO_ROUTE: &str = "no_route";
 
 const RETRIES: u32 = 4;

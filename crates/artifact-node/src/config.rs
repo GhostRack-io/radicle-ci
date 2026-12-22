@@ -84,9 +84,8 @@ pub struct Config {
     /// The shared download domain's listener; none without it.
     #[serde(default)]
     pub public: Option<Public>,
-    /// IPFS: with the table, each local entry is
-    /// indexed as a `UnixFS` DAG and served over Bitswap; without it,
-    /// nothing is.
+    /// IPFS: with the table, each local entry is indexed as a `UnixFS` DAG and
+    /// served over Bitswap; without it, nothing is.
     #[serde(default)]
     pub ipfs: Option<Ipfs>,
     #[serde(default)]
@@ -102,9 +101,8 @@ pub struct Public {
     pub listen: SocketAddr,
 }
 
-/// The `[ipfs]` table: each local entry is indexed
-/// as a `UnixFS` DAG and served on the IPFS network by the node's libp2p
-/// host ([`super::p2p`]).
+/// The `[ipfs]` table: each local entry is indexed as a `UnixFS` DAG and served
+/// on the IPFS network by the node's libp2p host ([`super::p2p`]).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ipfs {

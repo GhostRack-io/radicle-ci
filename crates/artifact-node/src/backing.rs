@@ -3,11 +3,11 @@
 //! `<prefix>/v1/<cid>/`: `bao` for a blob; `hashseq`, `meta` and
 //! `blobs/<blake3-hex>.bao` for each member of a collection. A `bao` object
 //! is the blob's pre-order BAO encoding at the local store's chunk groups
-//! (16 KiB): its size, then parents and content. Nothing is
-//! shared across CIDs, so deleting one never touches another. `done` is
-//! written last and holds the CID's content bytes in decimal; a copy
-//! without it is never read, and a delete takes it first. A copy of an
-//! older layout (`data`, a marker in `done`) is never read.
+//! (16 KiB): its size, then parents and content. Nothing is shared across CIDs,
+//! so deleting one never touches another. `done` is written last and holds the
+//! CID's content bytes in decimal; a copy without it is never read, and a
+//! delete takes it first. A copy of an older layout (`data`, a marker in
+//! `done`) is never read.
 //!
 //! Reads stream each object into the local store's BAO import, which
 //! verifies every chunk group against the CID's BLAKE3 tree before it

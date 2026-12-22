@@ -188,11 +188,11 @@ struct ApiState {
     syncs: HashMap<(Uuid, String), String>,
     /// Offered to every node whatever the rows say.
     extra_wants: Vec<Want>,
-    /// Released everywhere: `GET /objects` answers 404, and
-    /// `GET /deletions` lists those a node holds.
+    /// Released everywhere: `GET /objects` answers 404, and `GET /deletions`
+    /// lists those a node holds.
     released: Vec<String>,
-    /// `POST /ipfs`: each CID's `UnixFS` root, and the nodes
-    /// that reported it while holding it.
+    /// `POST /ipfs`: each CID's `UnixFS` root, and the nodes that reported it
+    /// while holding it.
     ipfs: HashMap<String, String>,
     ipfs_indexes: std::collections::HashSet<(Uuid, String)>,
 }
@@ -699,8 +699,7 @@ struct TestNode {
     public: axum::Router,
     root: tempfile::TempDir,
     iroh: Option<iroh::protocol::Router>,
-    /// Whether the importer runs: an upload's helpers then
-    /// wait for its import.
+    /// Whether the importer runs: an upload's helpers then wait for its import.
     importing: bool,
     /// Stops the importer when sent or dropped.
     stop: tokio::sync::watch::Sender<bool>,
@@ -3340,8 +3339,7 @@ async fn openssh_artifact_a_retried_persist_skips_what_it_published() {
     std::fs::write(directory.join(&foreign), b"partial").unwrap();
 
     // The connection drops at the sixth write, with the members written
-    // three at once: none or one is published, the others
-    // staged in part.
+    // three at once: none or one is published, the others staged in part.
     let connections = server.connections();
     server.drop_after_writes(5);
     assert!(
@@ -3658,8 +3656,8 @@ fn a_node_refuses_an_identity_whose_store_kind_differs() {
     identity.store_kind = Some("sftp".to_owned());
     let error = super::check_identity(&identity, &config).unwrap_err();
     assert!(error.to_string().contains("store kind"), "{error}");
-    // An identity without a kind, kept from or given by
-    // an older backend, still starts the node.
+    // An identity without a kind, kept from or given by an older backend, still
+    // starts the node.
     identity.store_kind = None;
     super::check_identity(&identity, &config).unwrap();
     let kept: ghostrack_artifact_wire::NodeIdentity = serde_json::from_value(serde_json::json!({
@@ -6361,8 +6359,8 @@ async fn an_index_never_evicts_a_held_upload_and_waits_for_room() {
     assert!(a.node.local.used().unwrap() <= disk * 2);
 }
 
-// IPFS serving: the node's libp2p host against clients and
-// DHT peers in this process, on loopback.
+// IPFS serving: the node's libp2p host against clients and DHT peers in this
+// process, on loopback.
 
 use super::bitswap::{Answer, PROTOCOLS, decode_answers, read_message};
 use libp2p::futures::{AsyncWriteExt as _, StreamExt as _};

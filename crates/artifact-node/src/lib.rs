@@ -362,11 +362,11 @@ impl Node {
     }
 }
 
-/// The node's own routes, behind its own proxy name: the
-/// monitor's `GET /healthz`, `GET /v1/ping`, which builders time to pick
-/// the nearest node, and the uploads. Anything else is the
-/// public listener's downloads, which a redirect from another node's
-/// public listener lands on, never redirected again.
+/// The node's own routes, behind its own proxy name: the monitor's `GET
+/// /healthz`, `GET /v1/ping`, which builders time to pick the nearest node, and
+/// the uploads. Anything else is the public listener's downloads, which a
+/// redirect from another node's public listener lands on, never redirected
+/// again.
 pub fn router(node: Arc<Node>) -> axum::Router {
     axum::Router::new()
         .route("/healthz", axum::routing::get(|| async { "ok" }))
@@ -608,8 +608,8 @@ async fn identity(backend: &dyn Backend, kept: &Path) -> Result<NodeIdentity> {
 
 /// Whether the backend's identity for the token is the configuration's:
 /// the node, its name, and its store with the store's kind. An identity
-/// without a kind (kept from or given by an older backend)
-/// is checked by its store alone.
+/// without a kind (kept from or given by an older backend) is checked by its
+/// store alone.
 ///
 /// # Errors
 /// The first that differs.
@@ -829,11 +829,10 @@ struct Tasks {
 }
 
 /// Start the node's work: with `[ipfs]` its libp2p host first (a
-/// failure to bind stops the start), so the first heartbeat
-/// carries the peer ID (one without it clears the node's `ipfs://`
-/// locations until the next), then the loops with the heartbeat, the
-/// importer of staged uploads left by a stop and the IPFS
-/// indexer.
+/// failure to bind stops the start), so the first heartbeat carries the peer ID
+/// (one without it clears the node's `ipfs://` locations until the next), then
+/// the loops with the heartbeat, the importer of staged uploads left by a stop
+/// and the IPFS indexer.
 ///
 /// # Errors
 /// The IPFS host cannot start.

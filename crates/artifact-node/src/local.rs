@@ -2,19 +2,17 @@
 //! retained CID is kept by the tag `ghostrack/<cid>` (on the `HashSeq` root
 //! for a collection), and a `SQLite` catalog `root/catalog.sqlite` of the
 //! entries, the uploads taken under each grant, the uploads staged under
-//! `root/imports/<cid>` for the importer and the queue of
-//! backend reports.
+//! `root/imports/<cid>` for the importer and the queue of backend reports.
 //!
 //! The tier holds at most `[local] limit_bytes`: the entries' content and
 //! outboards, what staged uploads hold until they are imported, plus what
-//! uploads and fills reserve while they stage. Room is
-//! made by evicting the oldest entries by `stored_at`, never one that is
-//! still to be persisted to the backing store or that a reader holds open.
-//! An upload is held for [`HOLD`] until another node or a backing store has
-//! a copy: held entries are evicted only after every unheld
-//! one, oldest first, and never for a fill ([`Evict::Unheld`]). Room that
-//! evicting every entry it may take would not make is refused at once,
-//! with nothing evicted.
+//! uploads and fills reserve while they stage. Room is made by evicting the
+//! oldest entries by `stored_at`, never one that is still to be persisted to
+//! the backing store or that a reader holds open. An upload is held for
+//! [`HOLD`] until another node or a backing store has a copy: held entries are
+//! evicted only after every unheld one, oldest first, and never for a fill
+//! ([`Evict::Unheld`]). Room that evicting every entry it may take would not
+//! make is refused at once, with nothing evicted.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -953,9 +951,9 @@ impl Catalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// A block of a local entry's index, by its binary CID:
-    /// the entry's CID and the block's row. The same block may be several
-    /// entries'; any one of them answers.
+    /// A block of a local entry's index, by its binary CID: the entry's CID and
+    /// the block's row. The same block may be several entries'; any one of them
+    /// answers.
     ///
     /// # Errors
     /// A database failure.
@@ -985,8 +983,8 @@ impl Catalog {
             .optional()?)
     }
 
-    /// The `UnixFS` roots of the local, indexed entries: the
-    /// keys the node provides on the DHT.
+    /// The `UnixFS` roots of the local, indexed entries: the keys the node
+    /// provides on the DHT.
     ///
     /// # Errors
     /// A database failure.
@@ -1452,10 +1450,9 @@ impl Local {
         Ok(tempfile::TempDir::new_in(&self.staging)?)
     }
 
-    /// The staged uploads and their directories agree: a
-    /// directory with no row is a stop between its rename and its commit,
-    /// whose client got no answer, and goes; a row with no directory lost
-    /// its files and goes too.
+    /// The staged uploads and their directories agree: a directory with no row
+    /// is a stop between its rename and its commit, whose client got no answer,
+    /// and goes; a row with no directory lost its files and goes too.
     fn reconcile_imports(&self) -> Result<()> {
         let staged: HashSet<String> = self
             .catalog
@@ -1492,10 +1489,10 @@ impl Local {
         self.imports.join(cid)
     }
 
-    /// Commit an upload staged in `dir`, under the room: its
-    /// directory moves to `imports/<cid>` and its row is inserted, unless
-    /// another upload of the CID is staged or the grant recorded it
-    /// already, when `dir` is dropped and nothing is recorded.
+    /// Commit an upload staged in `dir`, under the room: its directory moves to
+    /// `imports/<cid>` and its row is inserted, unless another upload of the
+    /// CID is staged or the grant recorded it already, when `dir` is dropped
+    /// and nothing is recorded.
     ///
     /// # Errors
     /// A database or file system failure; the files are removed.
@@ -1552,11 +1549,11 @@ impl Local {
         }
     }
 
-    /// Make the store's files of the blobs `hashes` durable:
-    /// iroh-blobs 0.103.1 writes an import's data and outboard files and
-    /// renames them into place without a sync. A blob or outboard small
-    /// enough to be inlined has no file: it is in the store's database,
-    /// which [`Local::install_staged`] syncs.
+    /// Make the store's files of the blobs `hashes` durable: iroh-blobs 0.103.1
+    /// writes an import's data and outboard files and renames them into place
+    /// without a sync. A blob or outboard small enough to be inlined has no
+    /// file: it is in the store's database, which [`Local::install_staged`]
+    /// syncs.
     ///
     /// # Errors
     /// A file or the data directory cannot be synced.
@@ -1809,9 +1806,9 @@ impl Local {
     /// Delete a local entry released everywhere, held or not,
     /// as eviction does: none while a reader has it open, or once a grant
     /// brought it again (its completion is queued, or its upload is
-    /// staged). A reader that starts
-    /// after finds it gone. The room is held throughout, so no upload
-    /// installs or records the CID between the check and the untag.
+    /// staged). A reader that starts after finds it gone. The room is held
+    /// throughout, so no upload installs or records the CID between the check
+    /// and the untag.
     ///
     /// # Errors
     /// A store or database failure.
