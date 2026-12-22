@@ -1,17 +1,22 @@
 # radicle-ci
 
-The Radicle CI node of the GhostRack CI app: what the app and the node
-exchange, the node's source service, the broker adapter, and a NixOS module
-that sets the node up.
+The Radicle CI node and the Radicle Artifact nodes of the GhostRack CI app:
+what the app and the nodes exchange, the CI node's source service and broker
+adapter, the artifact node, and NixOS modules that set the nodes up.
 
 | Part | What it does |
 |---|---|
 | `crates/node-wire` (`ghostrack-ci-node-wire`) | The identifiers and refs the app and node check, the source service's messages, the tag inventory, the identity document the node prints, and where the node keeps its programs. `VERSION` holds the node's provision version |
 | `crates/ci-source-node` (`ghostrack-ci-source-node`) | The node's source service: bundles a commit the app asks for into a bounded store and serves it to builders that hold a read grant signed by the app |
+| `crates/artifact-wire` (`ghostrack-artifact-wire`) | What the app and the artifact nodes exchange: the node API's messages and limits, and the signed grants uploads need |
+| `crates/artifact-node` (`ghostrack-artifact-node`) | An artifact node: keeps Radicle artifacts in a local cache before an optional S3 or SFTP store, takes uploads under a grant, and serves them over HTTP, iroh (`radiroh://`) and IPFS |
 | `adapter/` (`ghostrack-ci-adapter`) | The adapter the Radicle CI broker runs for each event. See its [README](adapter/README.md) |
 | `nix/ci-node.nix` | The NixOS module `nixosModules.ci-node` |
+| `nix/artifact-node.nix` | The NixOS module `nixosModules.artifact-node` |
+| `tools/radiroh-probe` | Fetches from an artifact node with upstream's iroh, for an interop test. Its own crate, outside the workspace |
+| `vendor/` | A libp2p crate with one version requirement lifted. See its [note](vendor/libp2p-swarm-0.48.0/GHOSTRACK.md) |
 
-## The NixOS module
+## The CI node's NixOS module
 
 ```nix
 {
@@ -30,15 +35,39 @@ The app writes the node's key and configs at runtime. Until they are in place
 each unit stays inactive. A switch never restarts the brokers, so it does not
 end running jobs.
 
-The flake also provides the packages `ghostrack-ci-source-node` and
-`ghostrack-ci-adapter`.
+## The artifact node's NixOS module
+
+```nix
+{
+  imports = [ radicle-ci.nixosModules.artifact-node ];
+  services.ghostrack-artifact-node.enable = true;
+}
+```
+
+One configuration serves every node. Each node's settings and secrets are
+files put in place on it, never in the Nix store:
+
+| File | Content |
+|---|---|
+| `/var/lib/ghostrack-artifact-node/node.toml` | The settings, as in the [example](crates/artifact-node/artifact-node.example.toml), readable by the user `ghostrack-artifact` |
+| `/var/lib/ghostrack-artifact-secrets/token` | The node's token |
+| `/var/lib/ghostrack-artifact-secrets/sftp.key` | The SSH key of an SFTP backing store |
+| `/var/lib/ghostrack-artifact-secrets/s3.toml` | The credentials of an S3 backing store |
+
+The unit stays inactive until `node.toml` is there. It reads the secrets at
+each start.
+
+The flake also provides the packages `ghostrack-artifact-node`,
+`ghostrack-ci-source-node` and `ghostrack-ci-adapter`.
 
 ## Checks
 
 ```sh
-cargo fmt --all -- --check
+cargo fmt -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+# Needs OpenSSH's sftp-server.
+cargo test --locked -p ghostrack-artifact-node openssh_ -- --include-ignored
 nix flake check
 ```
 

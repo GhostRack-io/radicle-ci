@@ -11,9 +11,14 @@ jobs:
           persist-credentials: false
       - name: Toolchain
         run: rustup show active-toolchain
-      - run: cargo fmt --all -- --check
+      - run: cargo fmt -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: The artifact node's SFTP store against OpenSSH
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends openssh-sftp-server
+          cargo test --locked -p ghostrack-artifact-node openssh_ -- --include-ignored
   flake:
     runs-on: ubuntu-latest
     steps:
@@ -22,4 +27,4 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
       - run: nix flake check
-      - run: nix build --no-link .#ghostrack-ci-source-node .#ghostrack-ci-adapter
+      - run: nix build --no-link .#ghostrack-artifact-node .#ghostrack-ci-source-node .#ghostrack-ci-adapter
