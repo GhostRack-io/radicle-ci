@@ -6436,6 +6436,7 @@ fn ipfs_settings(
         bootstrap,
         max_connections: 64,
         max_sends,
+        dht: super::p2p::DHT,
         idle: super::p2p::IDLE,
         public_only: false,
     }
@@ -6460,6 +6461,7 @@ async fn ipfs_host(
 /// A Bitswap client: it sends wantlists on one stream and reads the
 /// answers from the streams the node opens, unless it never reads them.
 struct Client {
+    control: libp2p_stream::Control,
     outbound: libp2p::Stream,
     answers: tokio::sync::mpsc::UnboundedReceiver<Answer>,
     /// Whether it is connected to the node.
@@ -6609,6 +6611,7 @@ impl Client {
             return None;
         };
         Some(Self {
+            control,
             outbound,
             answers,
             connected,
@@ -7036,6 +7039,26 @@ async fn an_indexed_root_is_provided_on_the_dht_with_the_announced_address_only(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(found.contains(&host.peer_id), "{found:?}");
+    // The node itself serves no DHT: on a connection that takes Bitswap, a
+    // DHT stream is refused.
+    let mut client = Client::new(&host, false, true).await;
+    let refused = client
+        .control
+        .open_stream(host.peer_id, super::p2p::KAD)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(_))
+        ),
+        "{refused:?}"
+    );
+    // The connection still takes Bitswap.
+    client
+        .control
+        .open_stream(host.peer_id, PROTOCOLS[0].clone())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -7094,6 +7117,8 @@ async fn near_the_cap_idle_connections_make_room_for_a_new_peer() {
     let mut settings = ipfs_settings(16, Vec::new());
     settings.max_connections = 16;
     settings.idle = Duration::from_secs(1);
+    // As a client the node refuses the DHT streams that hold these.
+    settings.dht = kad::Mode::Server;
     let host = ipfs_host_with(&a, settings).await;
     // Peers that each hold a DHT stream open, as Kubo's DHT clients do:
     // their connections never idle out on their own.

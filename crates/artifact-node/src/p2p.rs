@@ -3,14 +3,18 @@
 //! their roots on the Amino DHT.
 //!
 //! TCP with noise and yamux, QUIC v1, and DNS for the `/dnsaddr` bootstrap
-//! peers; no relay, `AutoNAT`, hole punching, mDNS or WebSocket. The DHT runs
-//! in server mode: the node is reachable at its `announce` addresses, which
-//! are the swarm's only external addresses. Identify hides the listen
-//! addresses, and the node's own provider records carry the `announce`
-//! ones, so peers learn no other. Connections are bounded in total, per
-//! peer and pending; an idle one closes after a minute. Streams a peer
-//! keeps open (kad's, Bitswap's) hold a connection, so near the cap the
-//! host closes the connections idle for that long, oldest first.
+//! peers; no relay, `AutoNAT`, hole punching, mDNS or WebSocket. The node is
+//! a DHT client: it provides its roots and answers no lookups of others,
+//! whose number grows with the network and not with what the node serves.
+//! Its provider records carry its addresses, so it is found without being in
+//! others' routing tables. The `announce` addresses are the swarm's only
+//! external addresses. Identify hides the listen addresses, and the node's
+//! own provider records carry the `announce` ones, so peers learn no other.
+//! Connections are bounded in total, per peer and pending; an idle one
+//! closes after a minute. A peer that keeps opening streams, or one the
+//! node's own lookups keep using, stays connected longer, so near the cap the
+//! host closes the connections open for that long without a Bitswap answer,
+//! oldest first.
 //!
 //! The roots are the catalog's (`entries.ipfs_cid` of the local entries):
 //! each is provided at the start, when the indexer writes it, and every
@@ -54,6 +58,8 @@ const PROVIDE_RETRY: Duration = Duration::from_mins(10);
 /// stream, stays open; near the cap, how long a connection without Bitswap
 /// answers is kept.
 pub const IDLE: Duration = Duration::from_mins(1);
+/// The node's side of the DHT: a client, which answers no lookups.
+pub const DHT: kad::Mode = kad::Mode::Client;
 const HOURLY: Duration = Duration::from_hours(1);
 /// How often idle connections are looked for at most, near the cap.
 const TRIM_EVERY: Duration = Duration::from_secs(1);
@@ -72,6 +78,9 @@ pub struct Settings {
     pub bootstrap: Vec<(PeerId, Multiaddr)>,
     pub max_connections: u32,
     pub max_sends: usize,
+    /// [`DHT`] (one test runs a server, whose peers hold their DHT streams
+    /// open).
+    pub dht: kad::Mode,
     /// [`IDLE`] (tests shorten it).
     pub idle: Duration,
     /// Whether peers' addresses must be public to enter the routing table
@@ -163,13 +172,13 @@ fn record_cost(record: &ProviderRecord) -> usize {
             .sum::<usize>()
 }
 
-/// kad's record store: others' records in a bounded [`MemoryStore`], the
-/// node's own provider records apart, so others' never crowd them out, and
-/// others' provider records in a map bounded by keys, providers a key,
-/// addresses a record and bytes ([`Store::purge`] drops the expired ones:
-/// kad drops them only when they are asked for). The node's own records
-/// carry the `announce` addresses: kad fills in the listen addresses for
-/// one without any.
+/// kad's record store: others' records, which only a DHT server takes, in a
+/// bounded [`MemoryStore`], the node's own provider records apart, so
+/// others' never crowd them out, and others' provider records in a map
+/// bounded by keys, providers a key, addresses a record and bytes
+/// ([`Store::purge`] drops the expired ones: kad drops them only when they
+/// are asked for). The node's own records carry the `announce` addresses:
+/// kad fills in the listen addresses for one without any.
 pub struct Store {
     local: PeerId,
     announce: Vec<Multiaddr>,
@@ -480,7 +489,7 @@ pub async fn start(
             config.set_provider_publication_interval(None);
             let mut kad =
                 kad::Behaviour::with_config(peer_id, Store::new(peer_id, announce.clone()), config);
-            kad.set_mode(Some(kad::Mode::Server));
+            kad.set_mode(Some(settings.dht));
             Behaviour {
                 limits: connection_limits::Behaviour::new(
                     connection_limits::ConnectionLimits::default()
@@ -620,6 +629,8 @@ struct Connections {
     trimmed_at: Option<tokio::time::Instant>,
     /// Connections closed as idle, since the hourly line.
     trimmed: u64,
+    /// Peers' connections refused at a cap, since the hourly line.
+    refused: u64,
 }
 
 impl Connections {
@@ -718,6 +729,7 @@ impl Running {
             roots = self.providing.roots.len(),
             provide_failures = self.providing.failures,
             idle_closed = std::mem::take(&mut self.connections.trimmed),
+            refused = std::mem::take(&mut self.connections.refused),
             "IPFS host, the last hour"
         );
     }
@@ -771,8 +783,11 @@ impl Running {
             SwarmEvent::IncomingConnectionError {
                 error: ListenError::Denied { .. },
                 ..
+            } => {
+                self.connections.refused += 1;
+                self.trim();
             }
-            | SwarmEvent::OutgoingConnectionError {
+            SwarmEvent::OutgoingConnectionError {
                 error: DialError::Denied { .. },
                 ..
             } => self.trim(),

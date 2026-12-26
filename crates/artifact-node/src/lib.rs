@@ -739,6 +739,7 @@ pub async fn run(config: Config) -> Result<()> {
                 bootstrap: ipfs.bootstrap()?,
                 max_connections: ipfs.max_connections,
                 max_sends: ipfs.max_sends,
+                dht: p2p::DHT,
                 idle: p2p::IDLE,
                 public_only: true,
             })
