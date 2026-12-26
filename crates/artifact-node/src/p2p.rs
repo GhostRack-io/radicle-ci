@@ -35,7 +35,6 @@ use libp2p::multiaddr::{Multiaddr, Protocol};
 use libp2p::swarm::{ConnectionId, DialError, ListenError, NetworkBehaviour, SwarmEvent};
 use libp2p::{PeerId, StreamProtocol, Swarm, connection_limits, identify, noise, ping, tcp, yamux};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use super::Node;
@@ -103,7 +102,7 @@ pub fn wildcards(port: u16) -> Vec<Multiaddr> {
         .collect()
 }
 
-fn public_v4(ip: Ipv4Addr) -> bool {
+pub(crate) fn public_v4(ip: Ipv4Addr) -> bool {
     let shared = ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64;
     !(ip.is_private()
         || ip.is_loopback()
@@ -347,14 +346,6 @@ pub struct Host {
     pub peer_id: PeerId,
     /// The addresses it listens on, as bound.
     pub listening: Vec<Multiaddr>,
-    task: JoinHandle<()>,
-}
-
-impl Host {
-    /// Wait for the host to stop.
-    pub async fn stopped(self) {
-        let _ = self.task.await;
-    }
 }
 
 /// The host's providing: which roots, and the queries running.
@@ -451,7 +442,8 @@ impl Providing {
 /// Start the host: bind its listeners (a TCP or QUIC IPv4 listener that
 /// does not bind fails the start; an IPv6 one is a warning), dial the
 /// bootstrap peers, serve Bitswap, and provide the roots until `stopped`.
-/// The node's heartbeat carries the peer ID from here on.
+/// The node's heartbeat carries the peer ID from here on. The host is one
+/// of the node's tasks ([`super::tasks`]).
 ///
 /// # Errors
 /// The swarm cannot be built, or an IPv4 listener does not bind.
@@ -522,7 +514,8 @@ pub async fn start(
     }
     let _ = node.ipfs_peer_id.set(peer_id.to_base58());
     let public_only = settings.public_only;
-    let task = tokio::spawn(async move {
+    let tasks = Arc::clone(&node);
+    tasks.tasks.spawn("IPFS host", async move {
         let mut host = Running {
             node,
             swarm,
@@ -538,11 +531,7 @@ pub async fn start(
         };
         host.run(&mut stopped).await;
     });
-    Ok(Host {
-        peer_id,
-        listening,
-        task,
-    })
+    Ok(Host { peer_id, listening })
 }
 
 /// Bind the listeners and wait for each to report an address.

@@ -3,6 +3,8 @@
 //! how both write a CID, a location and a size.
 pub mod grants;
 
+use std::net::Ipv4Addr;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -19,6 +21,8 @@ pub const MAX_SYNC_REPORT: usize = 1_000;
 pub const MAX_IPFS_REPORT: usize = 1_000;
 /// The most CIDs one `GET /deletions` lists.
 pub const MAX_DELETIONS: usize = 1_000;
+/// The most nodes one `GET /peers` lists.
+pub const MAX_PEERS: usize = 256;
 
 /// The error codes of the node API.
 pub mod codes {
@@ -119,6 +123,10 @@ pub struct NodeIdentity {
     /// The store's kind, `s3` or `sftp`.
     #[serde(default)]
     pub store_kind: Option<String>,
+    /// The node's address as peers dial it, with the iroh port of its
+    /// heartbeat. None from an older backend.
+    #[serde(default)]
+    pub ipv4: Option<Ipv4Addr>,
 }
 
 /// A tier's limit and use, in bytes.
@@ -376,6 +384,32 @@ pub fn size(bytes: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Nodes installed before the address and backends that do not send it
+    /// yet read each other's identities.
+    #[test]
+    fn an_identitys_address_is_additive() {
+        /// `NodeIdentity` as nodes had it before item 360h.
+        #[derive(serde::Deserialize)]
+        struct Older {
+            name: String,
+            #[serde(default)]
+            store_kind: Option<String>,
+        }
+        let id = "0190a3c0-0000-7000-8000-000000000001";
+        let older = serde_json::json!({"node_id": id, "name": "de-1",
+            "origin": "https://de-1.example.org", "store_id": null, "store_kind": null});
+        let identity: super::NodeIdentity = serde_json::from_value(older).unwrap();
+        assert_eq!(identity.ipv4, None);
+        let newer = super::NodeIdentity {
+            ipv4: Some(std::net::Ipv4Addr::new(203, 0, 113, 9)),
+            ..identity
+        };
+        let sent = serde_json::to_value(&newer).unwrap();
+        assert_eq!(sent["ipv4"], "203.0.113.9");
+        let read: Older = serde_json::from_value(sent).unwrap();
+        assert_eq!((read.name.as_str(), read.store_kind), ("de-1", None));
+    }
+
     /// Upstream's form, as its `EndpointId::to_url` printed it:
     /// `radiroh-probe url <key>` (`tools/radiroh-probe`, rad-artifact
     /// 0.23.3's `radicle-artifact-core`). The key is RFC 8032's first test

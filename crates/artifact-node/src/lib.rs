@@ -15,6 +15,10 @@
 //! The data plane keeps serving through a backend outage: grants verify
 //! with the keys cached on disk, and the steps that need the backend wait
 //! in the catalog's queue ([`queue`]).
+//!
+//! A stop is bounded ([`STOP`]): every task sees it and ends by itself,
+//! what still runs at the deadline is aborted, and the stores close.
+pub mod address;
 pub mod backing;
 pub mod bitswap;
 pub mod client;
@@ -28,6 +32,7 @@ pub mod s3;
 pub mod serve;
 pub mod sftp;
 pub mod sync;
+pub mod tasks;
 pub mod upload;
 
 use std::collections::{HashMap, HashSet};
@@ -50,10 +55,12 @@ use tokio::sync::{Notify, Semaphore, watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use self::address::DirectAddress;
 use self::backing::Backing;
 use self::client::{Api, Backend, CallError, Remote};
 use self::config::Config;
 use self::local::Local;
+use self::tasks::Tasks;
 
 /// The node's log filter when `RUST_LOG` is unset: INFO, and nothing of
 /// the libp2p and iroh stacks, whose lines and spans carry peer IDs and
@@ -83,6 +90,36 @@ pub const LOG_FILTER: &str = "info,libp2p=off,libp2p_core=off,libp2p_swarm=off,\
 /// also bounds how long a stop waits for the requests in flight.
 const LISTENER_IDLE: Duration = upload::BODY_IDLE.saturating_add(Duration::from_secs(15));
 
+/// How long each step of a stop may take.
+#[derive(Clone, Copy, Debug)]
+pub struct StopTimes {
+    /// The tasks, to end by themselves. What is left is aborted.
+    pub grace: Duration,
+    /// The aborted tasks, to end.
+    pub aborts: Duration,
+    /// The iroh endpoint, to close.
+    pub iroh: Duration,
+    /// The stores, to close.
+    pub stores: Duration,
+}
+
+/// The node's stop: the grace is above what its listeners take to drain.
+pub const STOP: StopTimes = StopTimes {
+    grace: LISTENER_IDLE.saturating_add(Duration::from_secs(5)),
+    aborts: Duration::from_secs(5),
+    iroh: Duration::from_secs(10),
+    stores: Duration::from_secs(10),
+};
+
+/// When systemd kills a node that has not stopped: `TimeoutStopSec` of the
+/// unit in `nix/artifact-node.nix`.
+const UNIT_STOP: Duration = Duration::from_mins(2);
+
+const _: () = assert!(
+    STOP.grace.as_secs() + STOP.aborts.as_secs() + STOP.iroh.as_secs() + STOP.stores.as_secs()
+        < UNIT_STOP.as_secs()
+);
+
 /// The connection limits of both listeners, behind the platform's HTTP
 /// proxy. No connection gives way to a new one, which would cut a long
 /// upload or download: the total is above what the proxy opens to a node.
@@ -109,6 +146,9 @@ const GC_INTERVAL: Duration = Duration::from_secs(30);
 const DOWNLOADS_LINE: Duration = Duration::from_hours(1);
 /// Store-full and over-limit warnings, at most this often.
 const WARN_EVERY: Duration = Duration::from_hours(1);
+
+/// The backend's last identity for the node, under its root.
+const IDENTITY_FILE: &str = "identity.json";
 
 /// The grant keys the node verifies uploads with, cached on disk so that
 /// uploads work through a backend outage.
@@ -194,6 +234,14 @@ pub struct Node {
     /// The node's iroh endpoint ID, hex.
     pub endpoint_key: String,
     pub iroh_port: u16,
+    /// The endpoint's direct address, as the backend has it.
+    pub direct: DirectAddress,
+    /// The backend's last identity on disk, when kept.
+    identity_file: Option<PathBuf>,
+    /// The node's running tasks: its loops, listeners and fills.
+    pub tasks: Tasks,
+    /// Whether the node stops.
+    pub stopped: watch::Receiver<bool>,
     pub(crate) uploads: Arc<Semaphore>,
     pub(crate) fills: Arc<Semaphore>,
     pub(crate) readers: Arc<Semaphore>,
@@ -213,6 +261,8 @@ pub struct Node {
     pub queue_wake: Notify,
     /// Wakes the sync when the backend answers again after an outage.
     pub sync_wake: Notify,
+    /// Wakes a sync that waits for a fill permit when one is given back.
+    pub(crate) fill_wake: Notify,
     /// Wakes the importer when an upload is staged.
     pub import_wake: Notify,
     /// Wakes the IPFS host when an entry is indexed: its root is provided.
@@ -248,7 +298,13 @@ pub struct Parts {
     pub keys: GrantKeyCache,
     pub limits: config::Limits,
     pub endpoint: Option<iroh::Endpoint>,
-    pub iroh_port: u16,
+    /// The iroh port and the address clients dial it at: given to
+    /// [`start_iroh`] too.
+    pub direct: DirectAddress,
+    /// Where the backend's identity is kept on disk, if anywhere.
+    pub identity_file: Option<PathBuf>,
+    /// Set, or its sender dropped, when the node stops.
+    pub stopped: watch::Receiver<bool>,
     /// The readers' permits, shared by HTTP and iroh-blobs: made with
     /// `limits.max_readers` and given to [`start_iroh`] too.
     pub readers: Arc<Semaphore>,
@@ -273,7 +329,11 @@ impl Node {
             limits,
             endpoint: parts.endpoint,
             endpoint_key,
-            iroh_port: parts.iroh_port,
+            iroh_port: parts.direct.port(),
+            direct: parts.direct,
+            identity_file: parts.identity_file,
+            tasks: Tasks::default(),
+            stopped: parts.stopped,
             uploads: Arc::new(Semaphore::new(limits.max_uploads)),
             fills: Arc::new(Semaphore::new(limits.max_fills)),
             readers: parts.readers,
@@ -286,6 +346,7 @@ impl Node {
             rtts: Mutex::default(),
             queue_wake: Notify::new(),
             sync_wake: Notify::new(),
+            fill_wake: Notify::new(),
             import_wake: Notify::new(),
             provide_wake: Notify::new(),
             ipfs_peer_id: std::sync::OnceLock::new(),
@@ -325,6 +386,35 @@ impl Node {
             warned.insert(what, now);
             tracing::warn!("{message}");
         }
+    }
+
+    /// Log `message` once per `what`.
+    pub(crate) fn warn_once(&self, what: &'static str, message: &str) {
+        let mut warned = self
+            .warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warned.insert(what, Instant::now()).is_none() {
+            tracing::warn!("{message}");
+        }
+    }
+
+    /// Announce the address the backend has for the node now, and keep it
+    /// for a start without the backend when it changed.
+    ///
+    /// # Errors
+    /// The backend does not answer or refuses.
+    pub async fn refresh_address(&self) -> Result<(), CallError> {
+        let identity = self.api().identity().await?;
+        if self
+            .direct
+            .update(identity.ipv4, self.endpoint.as_ref())
+            .await
+            && let Some(file) = &self.identity_file
+        {
+            keep_identity(file, &identity);
+        }
+        Ok(())
     }
 
     /// Refresh the grant keys from the backend.
@@ -481,13 +571,19 @@ fn provider_events(
 
 /// The node's iroh endpoint and the iroh-blobs protocol serving its store
 /// read only, its requests bounded by `readers` and its connections by
-/// `max_connections` ([`provider_events`]).
+/// `max_connections` ([`provider_events`]). It announces `direct` and
+/// publishes no other address of its own.
 ///
 /// # Errors
 /// The endpoint does not bind, or a relay or pkarr URL does not parse.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the endpoint's settings, each once"
+)]
 pub async fn start_iroh(
     secret: iroh::SecretKey,
     bind: SocketAddr,
+    direct: &DirectAddress,
     relays: &[String],
     pkarr_urls: &[String],
     local: &Local,
@@ -497,6 +593,7 @@ pub async fn start_iroh(
     start_iroh_throttled(
         secret,
         bind,
+        direct,
         relays,
         pkarr_urls,
         local,
@@ -518,6 +615,7 @@ pub async fn start_iroh(
 pub async fn start_iroh_throttled(
     secret: iroh::SecretKey,
     bind: SocketAddr,
+    direct: &DirectAddress,
     relays: &[String],
     pkarr_urls: &[String],
     local: &Local,
@@ -529,10 +627,13 @@ pub async fn start_iroh_throttled(
         .secret_key(secret)
         .bind_addr(bind)
         .map_err(|error| anyhow::anyhow!("iroh bind address: {error}"))?;
+    if let Some(direct) = direct.get() {
+        builder = builder.external_addr(direct);
+    }
     for url in pkarr_urls {
         let url: url::Url = url.parse().with_context(|| format!("pkarr URL {url}"))?;
         builder = builder
-            .address_lookup(PkarrPublisher::builder(url.clone()))
+            .address_lookup(PkarrPublisher::builder(url.clone()).addr_filter(direct.filter()))
             .address_lookup(PkarrResolver::builder(url));
     }
     let relays = relays
@@ -595,14 +696,22 @@ struct Credentials {
     secret_key: String,
 }
 
+/// Keep the backend's identity for a start without it.
+fn keep_identity(file: &Path, identity: &NodeIdentity) {
+    if let Ok(bytes) = serde_json::to_vec(identity) {
+        let partial = file.with_extension("partial");
+        if std::fs::write(&partial, bytes).is_ok() {
+            let _ = std::fs::rename(&partial, file);
+        }
+    }
+}
+
 /// The node's identity as the backend has its token: asked at the start,
 /// or the one kept from the last start while the backend does not answer.
 async fn identity(backend: &dyn Backend, kept: &Path) -> Result<NodeIdentity> {
     match Api(backend).identity().await {
         Ok(identity) => {
-            if let Ok(bytes) = serde_json::to_vec(&identity) {
-                let _ = std::fs::write(kept, bytes);
-            }
+            keep_identity(kept, &identity);
             Ok(identity)
         }
         Err(CallError::Unavailable) => {
@@ -653,7 +762,7 @@ fn check_identity(identity: &NodeIdentity, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Start the node and serve until SIGTERM.
+/// Start the node and serve until SIGTERM, then stop it within [`STOP`].
 ///
 /// # Errors
 /// Invalid configuration or secrets, a token the backend holds for another
@@ -663,7 +772,7 @@ pub async fn run(config: Config) -> Result<()> {
     let secret = node_key(&config.node_key_file)?;
     std::fs::create_dir_all(&config.root)?;
     let backend: Arc<dyn Backend> = Arc::new(Remote::new(&config.core_origin, token)?);
-    let identity = identity(&*backend, &config.root.join("identity.json")).await?;
+    let identity = identity(&*backend, &config.root.join(IDENTITY_FILE)).await?;
     check_identity(&identity, &config)?;
     let backing = match &config.backing {
         None => None,
@@ -708,10 +817,48 @@ pub async fn run(config: Config) -> Result<()> {
     )
     .await?;
     let local = Arc::new(local);
+    let serving = Box::pin(serve(
+        &config,
+        identity,
+        secret,
+        backend,
+        backing,
+        Arc::clone(&local),
+        terminate(),
+    ));
+    closing(&local, serving).await
+}
+
+/// Close the stores once `serving` ends, with an error too, which is
+/// returned after it.
+async fn closing(local: &Local, serving: impl Future<Output = Result<()>>) -> Result<()> {
+    let served = serving.await;
+    if tokio::time::timeout(STOP.stores, local.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("the artifact node's store did not close in time");
+    }
+    served
+}
+
+/// Serve over the open local tier until `ended`, then stop the node's
+/// tasks and its iroh endpoint within [`STOP`].
+async fn serve(
+    config: &Config,
+    identity: NodeIdentity,
+    secret: iroh::SecretKey,
+    backend: Arc<dyn Backend>,
+    backing: Option<Arc<Backing>>,
+    local: Arc<Local>,
+    ended: impl Future<Output = Result<()>>,
+) -> Result<()> {
     let readers = Arc::new(Semaphore::new(config.limits.max_readers));
+    let direct = DirectAddress::new(identity.ipv4, config.iroh_port);
     let iroh = start_iroh(
         secret,
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.iroh_port)),
+        &direct,
         &config.relays(),
         &config.pkarr_urls(),
         &local,
@@ -719,23 +866,40 @@ pub async fn run(config: Config) -> Result<()> {
         config.limits.max_readers,
     )
     .await?;
+    let (stop, stopped) = watch::channel(false);
     let node = Arc::new(Node::new(Parts {
         node_id: identity.node_id,
-        name: identity.name.clone(),
-        origin: identity.origin.clone(),
-        local: Arc::clone(&local),
+        name: identity.name,
+        origin: identity.origin,
+        local,
         backing,
-        backend: Arc::clone(&backend),
+        backend,
         keys: GrantKeyCache::load(Some(config.root.join("grant-keys.json"))),
         limits: config.limits,
         endpoint: Some(iroh.endpoint().clone()),
-        iroh_port: config.iroh_port,
+        direct,
+        identity_file: Some(config.root.join(IDENTITY_FILE)),
+        stopped,
         readers,
     }));
+    let served = match start(&node, config).await {
+        Ok(()) => ended.await,
+        Err(error) => Err(error),
+    };
+    tracing::info!("artifact node stopping");
+    let _ = stop.send(true);
+    let stopped = stop_node(&node, Some(iroh), STOP).await;
+    served.and(stopped)
+}
+
+/// Start the node's tasks and its listeners.
+///
+/// # Errors
+/// An invalid IPFS key or address, or a listener that does not bind.
+async fn start(node: &Arc<Node>, config: &Config) -> Result<()> {
     if let Err(error) = node.refresh_keys().await {
         tracing::warn!(%error, "the grant keys could not be fetched; using the cached ones");
     }
-    let (stop, stopped) = watch::channel(false);
     let ipfs = match &config.ipfs {
         Some(ipfs) => {
             let key_file = ipfs
@@ -756,117 +920,110 @@ pub async fn run(config: Config) -> Result<()> {
         }
         None => None,
     };
-    let Tasks {
-        loops,
-        importer,
-        indexer,
-        host,
-    } = start_tasks(&node, ipfs, &stopped).await?;
+    start_tasks(node, ipfs).await?;
     if let Some(ipfs) = &config.ipfs {
         tracing::info!(port = ipfs.port, "IPFS host serving");
     }
-    {
-        let node = Arc::clone(&node);
-        let mut stopped = stopped.clone();
-        tokio::spawn(async move {
-            let mut hours = tokio::time::interval(DOWNLOADS_LINE);
-            hours.tick().await;
-            loop {
-                tokio::select! {
-                    _ = hours.tick() => node.downloads.log_hour(),
-                    () = queue::until(&mut stopped) => return,
-                }
-            }
-        });
-    }
     // The shared download domain's listener needs no certificate of its
     // own: the platform's HTTP proxy holds it.
-    let public = match &config.public {
-        Some(public) => {
-            let listener = tokio::net::TcpListener::bind(public.listen)
-                .await
-                .with_context(|| format!("bind {}", public.listen))?;
-            tracing::info!(listen = %public.listen, "artifact downloads serving");
-            Some(tokio::spawn(ghostrack_node_listener::serve_plain(
+    if let Some(public) = &config.public {
+        let listener = tokio::net::TcpListener::bind(public.listen)
+            .await
+            .with_context(|| format!("bind {}", public.listen))?;
+        tracing::info!(listen = %public.listen, "artifact downloads serving");
+        node.tasks.spawn_fallible(
+            "artifact downloads",
+            ghostrack_node_listener::serve_plain(
                 "artifact downloads",
                 listener,
                 listener_limits(config.limits.max_readers),
-                public_router(Arc::clone(&node)),
-                stopped.clone(),
-            )))
-        }
-        None => None,
-    };
-
+                public_router(Arc::clone(node)),
+                node.stopped.clone(),
+            ),
+        );
+    }
     // The node's own listener, plain HTTP behind its own proxy route: the
     // proxy holds the certificate.
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("bind {}", config.listen))?;
     tracing::info!(listen = %config.listen, node = %node.name, radiroh = ?node.radiroh(), "artifact node serving");
-    let server = tokio::spawn(ghostrack_node_listener::serve_plain(
+    node.tasks.spawn_fallible(
         "artifact node",
-        listener,
-        listener_limits(config.limits.max_readers),
-        router(Arc::clone(&node)),
-        stopped.clone(),
-    ));
-    terminate().await?;
-    tracing::info!("artifact node stopping");
-    let _ = stop.send(true);
-    server.await??;
-    let _ = loops.await;
-    let _ = importer.await;
-    if let Some(indexer) = indexer {
-        let _ = indexer.await;
-    }
-    if let Some(host) = host {
-        host.stopped().await;
-    }
-    if let Some(public) = public {
-        let _ = public.await;
-    }
-    let _ = iroh.shutdown().await;
-    local.shutdown().await;
+        ghostrack_node_listener::serve_plain(
+            "artifact node",
+            listener,
+            listener_limits(config.limits.max_readers),
+            router(Arc::clone(node)),
+            node.stopped.clone(),
+        ),
+    );
     Ok(())
 }
 
-/// The node's work beside its listeners, until it stops.
-struct Tasks {
-    loops: tokio::task::JoinHandle<()>,
-    importer: tokio::task::JoinHandle<()>,
-    indexer: Option<tokio::task::JoinHandle<()>>,
-    host: Option<p2p::Host>,
+/// Wait for the node's tasks, which see its stop, then close its iroh
+/// endpoint, each within `times`. Tasks that still run after the grace are
+/// aborted: a restart recovers what they leave, as it does after a crash.
+///
+/// # Errors
+/// The error a listener ended with.
+async fn stop_node(node: &Node, iroh: Option<IrohRouter>, times: StopTimes) -> Result<()> {
+    if tokio::time::timeout(times.grace, node.tasks.ended())
+        .await
+        .is_err()
+    {
+        tracing::warn!(running = ?node.tasks.running(), "artifact node stop timed out");
+        node.tasks.abort();
+        let _ = tokio::time::timeout(times.aborts, node.tasks.ended()).await;
+    }
+    if let Some(iroh) = iroh {
+        let _ = tokio::time::timeout(times.iroh, iroh.shutdown()).await;
+    }
+    node.tasks.take_error().map_or(Ok(()), Err)
 }
 
-/// Start the node's work: with `[ipfs]` its libp2p host first (a
-/// failure to bind stops the start), so the first heartbeat carries the peer ID
-/// (one without it clears the node's `ipfs://` locations until the next), then
-/// the loops with the heartbeat, the importer of staged uploads left by a stop
-/// and the IPFS indexer.
+/// Start the node's work beside its listeners, as tasks of its own: with
+/// `[ipfs]` its libp2p host first (a failure to bind stops the start), so the
+/// first heartbeat carries the peer ID (one without it clears the node's
+/// `ipfs://` locations until the next), then the timed calls with the
+/// heartbeat, the queue, the sync and its hold checks, the importer of
+/// staged uploads left by a stop, the IPFS indexer and the downloads' hourly
+/// line.
 ///
 /// # Errors
 /// The IPFS host cannot start.
-async fn start_tasks(
-    node: &Arc<Node>,
-    ipfs: Option<p2p::Settings>,
-    stopped: &watch::Receiver<bool>,
-) -> Result<Tasks> {
-    let host = match ipfs {
-        Some(settings) => Some(p2p::start(Arc::clone(node), settings, stopped.clone()).await?),
-        None => None,
-    };
-    let loops = tokio::spawn(queue::run_loops(Arc::clone(node), stopped.clone()));
-    let importer = tokio::spawn(upload::importer(Arc::clone(node), stopped.clone()));
-    let indexer = host
-        .is_some()
-        .then(|| tokio::spawn(ipfs::indexer(Arc::clone(node), stopped.clone())));
-    Ok(Tasks {
-        loops,
-        importer,
-        indexer,
-        host,
-    })
+async fn start_tasks(node: &Arc<Node>, ipfs: Option<p2p::Settings>) -> Result<()> {
+    let stopped = || node.stopped.clone();
+    let tasks = &node.tasks;
+    if let Some(settings) = ipfs {
+        p2p::start(Arc::clone(node), settings, stopped()).await?;
+        tasks.spawn("IPFS indexer", ipfs::indexer(Arc::clone(node), stopped()));
+    }
+    tasks.spawn("timed calls", queue::run_timed(Arc::clone(node), stopped()));
+    tasks.spawn("queue", queue::run(Arc::clone(node), stopped()));
+    tasks.spawn(
+        "sync",
+        sync::run(Arc::clone(node), stopped(), sync::SYNC_EVERY),
+    );
+    tasks.spawn(
+        "hold checks",
+        sync::check_holds(Arc::clone(node), stopped(), sync::HOLD_CHECK),
+    );
+    tasks.spawn("importer", upload::importer(Arc::clone(node), stopped()));
+    tasks.spawn("downloads line", log_downloads(Arc::clone(node), stopped()));
+    Ok(())
+}
+
+/// Log the downloads' counts every hour until the node stops.
+async fn log_downloads(node: Arc<Node>, mut stopped: watch::Receiver<bool>) {
+    let mut hours = tokio::time::interval(DOWNLOADS_LINE);
+    hours.tick().await;
+    loop {
+        tokio::select! {
+            _ = hours.tick() => node.downloads.log_hour(),
+            () = queue::until(&mut stopped) => return,
+        }
+    }
 }
 
 async fn terminate() -> Result<()> {

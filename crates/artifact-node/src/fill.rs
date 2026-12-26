@@ -17,7 +17,8 @@
 //! asking for the CID join it. A reader's fill that no reader has
 //! followed for [`READ_GRACE`] stops, so a client that left keeps no
 //! permit, room or egress, while one that asks again within it (after a
-//! `503 filling`) joins. A `HEAD` never starts a fill ([`running`],
+//! `503 filling`) joins. The node's stop ends every fill that still
+//! fetches. A `HEAD` never starts a fill ([`running`],
 //! [`content_bytes`]). The backend's lookup takes a fill permit too, so
 //! misses never call the backend more than `max_fills` at once. Its
 //! progress ([`Progress`]) tells readers the content's size once known and
@@ -39,17 +40,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use ghostrack_artifact_wire::{Kind, ObjectInfo, Peer, codes, parse_cid};
+use ghostrack_artifact_wire::{Kind, MAX_PEERS, ObjectInfo, Peer, codes, parse_cid};
 use iroh_blobs::api::TempTag;
 use iroh_blobs::api::proto::BlobStatus;
 use iroh_blobs::protocol::{ChunkRanges, GetRequest};
 use iroh_blobs::{Hash, HashAndFormat};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use uuid::Uuid;
 
 use super::Node;
 use super::client::CallError;
 use super::local::{Entry, Evict, Full, Job, Local, Reservation, blob_disk_bytes, hash_and_format};
+use super::queue::until;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A fetch's time: a minute and a second per MiB.
@@ -196,9 +198,7 @@ pub async fn content_bytes(node: &Arc<Node>, cid: &str) -> Result<u64, FillError
     let info = if let Some(info) = cached_object(node, cid) {
         info
     } else {
-        let Ok(_permit) = Arc::clone(&node.fills).try_acquire_owned() else {
-            return Err(FillError::Busy);
-        };
+        let _permit = permit(node)?;
         object(node, cid).await?.ok_or(FillError::Unavailable)?
     };
     if info.bytes > node.limits.max_object_bytes {
@@ -394,12 +394,47 @@ fn cached_peers(node: &Node) -> Option<(DateTime<Utc>, Vec<Peer>)> {
 /// backend does not answer.
 async fn fetch_peers(node: &Node) -> Option<Vec<Peer>> {
     let found = node.api().peers().await.ok()?;
+    if found.peers.len() >= MAX_PEERS {
+        node.warn_once(
+            "peers_capped",
+            "the backend lists as many nodes as one answer holds; this node may not know them all",
+        );
+    }
     *node
         .peers
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some((Instant::now(), found.peers.clone()));
     Some(found.peers)
+}
+
+/// One of the node's `max_fills`. Dropped, it wakes a sync that waits for
+/// one ([`super::sync::pass`]).
+pub(crate) struct Permit {
+    node: Arc<Node>,
+    held: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        // Given back before the sync looks.
+        drop(self.held.take());
+        self.node.fill_wake.notify_one();
+    }
+}
+
+/// A fill permit.
+///
+/// # Errors
+/// [`FillError::Busy`] when every one is taken.
+pub(crate) fn permit(node: &Arc<Node>) -> Result<Permit, FillError> {
+    let held = Arc::clone(&node.fills)
+        .try_acquire_owned()
+        .map_err(|_| FillError::Busy)?;
+    Ok(Permit {
+        node: Arc::clone(node),
+        held: Some(held),
+    })
 }
 
 /// A fill that already ended, for a CID that is local.
@@ -449,16 +484,15 @@ pub fn start(
     if known_unknown(node, cid) {
         return Err(FillError::NotAdmitted);
     }
-    let Ok(permit) = Arc::clone(&node.fills).try_acquire_owned() else {
-        return Err(FillError::Busy);
-    };
+    let permit = permit(node)?;
     let (progress, flight) = watch::channel(Progress::Running { bytes: None });
     flights.insert(cid.to_owned(), flight.clone());
     drop(flights);
+    let tasks = &node.tasks;
     let node = Arc::clone(node);
     let cid = cid.to_owned();
     let first = first.map(str::to_owned);
-    tokio::spawn(async move {
+    tasks.spawn("fill", async move {
         let result = run(&node, &cid, kind, purpose, first.as_deref(), &progress).await;
         // The permit goes first, so a reader the end wakes may start the
         // next fill; then the flight, so a new request starts afresh.
@@ -500,7 +534,8 @@ pub async fn ensure_local(node: &Arc<Node>, cid: &str, purpose: Purpose) -> Resu
     finished(&mut flight).await
 }
 
-/// The fill's task, holding its permit.
+/// The fill's task, holding its permit. The node's stop ends it while it
+/// looks for the CID or fetches it; an install runs to its end.
 async fn run(
     node: &Arc<Node>,
     cid: &str,
@@ -512,21 +547,23 @@ async fn run(
     if node.local.is_local(cid)? {
         return Ok(());
     }
-    let info = object(node, cid).await?;
+    let mut stopped = node.stopped.clone();
+    let info = tokio::select! {
+        info = object(node, cid) => info?,
+        () = until(&mut stopped) => return Err(FillError::Unavailable),
+    };
     // What a failed or stopped fill wrote is collected, once no reader
     // holds it.
     let leftovers = node.local.leftovers();
     let fetching = fill_from(node, cid, kind, info, purpose.evict(), first, progress);
-    let fetched = match purpose {
-        Purpose::Sync => fetching.await,
-        // Stopped only while fetching: an install runs to its end.
-        Purpose::Read => tokio::select! {
-            fetched = fetching => fetched,
-            () = unfollowed(progress, node.read_grace) => {
-                tracing::info!(%cid, "a fill no reader followed was stopped");
-                Err(FillError::Unavailable)
-            }
-        },
+    // Stopped only while fetching: an install runs to its end.
+    let fetched = tokio::select! {
+        fetched = fetching => fetched,
+        () = unfollowed(progress, node.read_grace), if purpose == Purpose::Read => {
+            tracing::info!(%cid, "a fill no reader followed was stopped");
+            Err(FillError::Unavailable)
+        }
+        () = until(&mut stopped) => Err(FillError::Unavailable),
     };
     let filled = match fetched {
         Ok(fetched) => install(node, cid, kind, fetched).await,

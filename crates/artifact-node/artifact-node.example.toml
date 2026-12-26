@@ -6,6 +6,7 @@ name = "de-1"
 # Plain HTTP behind the node's own proxy route: pings, uploads, downloads.
 listen = "0.0.0.0:8081"
 # UDP: iroh-blobs, the node's radiroh:// location.
+# Clients dial it at the node's address, so its forward keeps the port.
 iroh_port = 7843
 root = "/var/lib/ghostrack-artifact-node/data"
 
@@ -24,6 +25,7 @@ node_key_file = "/var/lib/ghostrack-artifact-node/node.key"
 [local]
 # Content, iroh outboards and uploads being staged. The oldest data goes
 # first when it is full.
+# An upload needs twice its size free: the largest is about half of this.
 limit_bytes = 107374182400
 
 # Optional: a backing store. Nodes naming the same store_id share it.

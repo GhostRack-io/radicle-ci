@@ -47,8 +47,6 @@ pub const UNAVAILABLE_BACKOFF: Duration = Duration::from_mins(10);
 const MAX_BACKED_OFF: usize = 10_000;
 /// The fill permits a sync leaves to readers.
 const FREE_PERMITS: usize = 2;
-/// How often a sync waiting for a fill permit looks again.
-const PERMIT_POLL: Duration = Duration::from_millis(200);
 
 /// How a sync pass ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +121,7 @@ fn skip(node: &Node, pass: &mut Pass, cid: &str) -> anyhow::Result<()> {
 /// A catalog failure.
 pub async fn pass(node: &Arc<Node>, stopped: &watch::Receiver<bool>) -> anyhow::Result<Pass> {
     let half = node.local.limit() / 2;
+    let mut stopping = stopped.clone();
     let mut pass = Pass {
         end: PassEnd::CaughtUp,
         done: 0,
@@ -176,11 +175,14 @@ pub async fn pass(node: &Arc<Node>, stopped: &watch::Receiver<bool>) -> anyhow::
                 return Ok(pass);
             }
             while node.fills.available_permits() < FREE_PERMITS {
-                if *stopped.borrow() {
-                    pass.end = PassEnd::Stopped;
-                    return Ok(pass);
+                // Each permit given back wakes it ([`fill::Permit`]).
+                tokio::select! {
+                    () = node.fill_wake.notified() => {}
+                    () = until(&mut stopping) => {
+                        pass.end = PassEnd::Stopped;
+                        return Ok(pass);
+                    }
                 }
-                tokio::time::sleep(PERMIT_POLL).await;
             }
             let local = node.local.is_local(&want.cid)?;
             match fill::ensure_local(node, &want.cid, Purpose::Sync).await {
@@ -241,46 +243,25 @@ pub async fn release_holds(node: &Node) -> anyhow::Result<usize> {
     Ok(released)
 }
 
-/// The sync passes until the node stops, and beside them the hold checks,
-/// which a long pass does not hold up.
-pub async fn run(node: Arc<Node>, stopped: watch::Receiver<bool>) {
-    run_every(node, stopped, SYNC_EVERY, HOLD_CHECK).await;
-}
-
-/// [`run`], with a pass every `passes` and a hold check every `checks`.
-pub async fn run_every(
-    node: Arc<Node>,
-    mut stopped: watch::Receiver<bool>,
-    passes: Duration,
-    checks: Duration,
-) {
-    let holds = {
-        let node = Arc::clone(&node);
-        let mut stopped = stopped.clone();
-        tokio::spawn(async move {
-            let mut holds = tokio::time::interval(checks);
-            holds.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = holds.tick() => {}
-                    () = until(&mut stopped) => return,
-                }
-                if let Err(error) = release_holds(&node).await {
-                    tracing::warn!(error = %format!("{error:#}"), "the artifact holds were not checked");
-                }
-            }
-        })
-    };
+/// The sync passes until the node stops, one every `every`. A stop drops
+/// the pass in progress: its reports are queued as each CID ends, and the
+/// next start's pass takes the rest.
+pub async fn run(node: Arc<Node>, mut stopped: watch::Receiver<bool>, every: Duration) {
     // A long pass is followed by one more, not by the ticks it missed.
-    let mut passes = tokio::time::interval(passes);
+    let mut passes = tokio::time::interval(every);
     passes.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = passes.tick() => {}
             () = node.sync_wake.notified() => {}
-            () = until(&mut stopped) => break,
+            () = until(&mut stopped) => return,
         }
-        match pass(&node, &stopped).await {
+        let watched = stopped.clone();
+        let ended = tokio::select! {
+            ended = pass(&node, &watched) => ended,
+            () = until(&mut stopped) => return,
+        };
+        match ended {
             Ok(pass) if pass.done + pass.skipped > 0 => {
                 tracing::info!(done = pass.done, skipped = pass.skipped, end = ?pass.end, "artifact sync pass");
             }
@@ -290,5 +271,24 @@ pub async fn run_every(
             }
         }
     }
-    let _ = holds.await;
+}
+
+/// The hold checks until the node stops, one every `every`: a task beside
+/// the sync's, so a long pass does not hold them up.
+pub async fn check_holds(node: Arc<Node>, mut stopped: watch::Receiver<bool>, every: Duration) {
+    let mut checks = tokio::time::interval(every);
+    checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = checks.tick() => {}
+            () = until(&mut stopped) => return,
+        }
+        let released = tokio::select! {
+            released = release_holds(&node) => released,
+            () = until(&mut stopped) => return,
+        };
+        if let Err(error) = released {
+            tracing::warn!(error = %format!("{error:#}"), "the artifact holds were not checked");
+        }
+    }
 }

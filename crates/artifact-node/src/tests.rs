@@ -27,6 +27,7 @@ use iroh_blobs::Hash;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
+use super::address::DirectAddress;
 use super::backing::{Backing, BackingError, Lane, ObjectStore};
 use super::client::{Backend, CallError};
 use super::config::Limits;
@@ -159,6 +160,8 @@ struct FakeNode {
     revoked: bool,
     /// When it was made, on the fake's clock.
     created: u64,
+    /// Its address in `GET /node`; none as an older backend answers.
+    ipv4: Option<Ipv4Addr>,
     /// Its last heartbeat.
     seen: Option<chrono::DateTime<Utc>>,
     /// Each heartbeat's IPFS peer ID.
@@ -239,6 +242,7 @@ impl FakeApi {
                 iroh_port: None,
                 revoked: false,
                 created,
+                ipv4: None,
                 seen: None,
                 ipfs_peer_ids: Vec::new(),
             },
@@ -556,6 +560,7 @@ impl FakeApi {
                 origin: format!("https://radicle-ci-artifacts-{}.example.org", me.name),
                 store_id: me.store,
                 store_kind: me.store.map(|_| "s3".to_owned()),
+                ipv4: me.ipv4,
             }),
             ("POST", "/heartbeat") => {
                 let beat: ghostrack_artifact_wire::Heartbeat =
@@ -701,7 +706,7 @@ struct TestNode {
     iroh: Option<iroh::protocol::Router>,
     /// Whether the importer runs: an upload's helpers then wait for its import.
     importing: bool,
-    /// Stops the importer when sent or dropped.
+    /// Stops the node's tasks when sent or dropped.
     stop: tokio::sync::watch::Sender<bool>,
 }
 
@@ -771,6 +776,7 @@ async fn node(setup: Setup<'_>) -> TestNode {
             super::start_iroh_throttled(
                 secret,
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &DirectAddress::new(None, 0),
                 &[],
                 &[],
                 &local,
@@ -788,6 +794,7 @@ async fn node(setup: Setup<'_>) -> TestNode {
         .as_ref()
         .map_or(1, |router| router.endpoint().bound_sockets()[0].port());
     let keys = GrantKeyCache::load(Some(root.path().join("grant-keys.json")));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut built = Node::new(Parts {
         node_id,
         name: setup.name.to_owned(),
@@ -798,7 +805,9 @@ async fn node(setup: Setup<'_>) -> TestNode {
         keys,
         limits: Limits::default(),
         endpoint: iroh.as_ref().map(|router| router.endpoint().clone()),
-        iroh_port,
+        direct: DirectAddress::new(None, iroh_port),
+        identity_file: Some(root.path().join(super::IDENTITY_FILE)),
+        stopped,
         readers,
     });
     if let Some(grace) = setup.read_grace {
@@ -809,7 +818,6 @@ async fn node(setup: Setup<'_>) -> TestNode {
     let node = Arc::new(built);
     node.heartbeat().await.unwrap();
     node.refresh_keys().await.unwrap();
-    let (stop, _) = tokio::sync::watch::channel(false);
     let mut made = TestNode {
         router: router(Arc::clone(&node)),
         public: super::public_router(Arc::clone(&node)),
@@ -3721,6 +3729,7 @@ fn a_node_refuses_an_identity_whose_store_kind_differs() {
         origin: "https://radicle-ci-artifacts-de-1.example.org".to_owned(),
         store_id: Some(backing.store_id),
         store_kind: Some("s3".to_owned()),
+        ipv4: None,
     };
     super::check_identity(&identity, &config).unwrap();
     identity.store_kind = Some("sftp".to_owned());
@@ -3892,17 +3901,20 @@ async fn sync_leaves_the_last_fill_permits_to_readers() {
     let cid = uploaded(&api, &a, &bytes_of(45, 20_000)).await;
     drain_all(&a.node).await;
     // Readers hold all but one permit: the sync waits.
-    let held = Arc::clone(&b.node.fills)
-        .acquire_many_owned(u32::try_from(Limits::default().max_fills - 1).unwrap())
-        .await
-        .unwrap();
+    let mut held: Vec<_> = (1..Limits::default().max_fills)
+        .map(|_| super::fill::permit(&b.node).unwrap())
+        .collect();
     let node = Arc::clone(&b.node);
     let pass = tokio::spawn(async move { super::sync::pass(&node, &stopped()).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(!pass.is_finished());
     assert!(!b.node.local.is_local(&cid).unwrap());
-    drop(held);
-    assert_eq!(pass.await.unwrap().done, 1);
+    // One given back leaves two free: it wakes the pass.
+    drop(held.pop());
+    let pass = tokio::time::timeout(Duration::from_secs(20), pass)
+        .await
+        .unwrap();
+    assert_eq!(pass.unwrap().done, 1);
     assert!(b.node.local.is_local(&cid).unwrap());
     drop((a.iroh, b.iroh));
 }
@@ -3979,7 +3991,9 @@ async fn sync_against_a_backend_without_it_syncs_nothing() {
         keys: GrantKeyCache::load(None),
         limits: Limits::default(),
         endpoint: None,
-        iroh_port: 1,
+        direct: DirectAddress::new(None, 1),
+        identity_file: None,
+        stopped: stopped(),
         readers: Arc::new(tokio::sync::Semaphore::new(1)),
     });
     let pass = super::sync::pass(&Arc::new(b), &stopped()).await.unwrap();
@@ -4313,10 +4327,14 @@ async fn holds_are_released_while_a_sync_pass_waits_for_a_fill_permit() {
         .await
         .unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let running = tokio::spawn(super::sync::run_every(
+    let running = tokio::spawn(super::sync::run(
+        Arc::clone(&a.node),
+        stopped.clone(),
+        Duration::from_hours(1),
+    ));
+    let checks = tokio::spawn(super::sync::check_holds(
         Arc::clone(&a.node),
         stopped,
-        Duration::from_hours(1),
         Duration::from_millis(100),
     ));
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -4339,6 +4357,7 @@ async fn holds_are_released_while_a_sync_pass_waits_for_a_fill_permit() {
     assert!(!running.is_finished());
     stop.send(true).unwrap();
     running.await.unwrap();
+    checks.await.unwrap();
     drop(readers);
 }
 
@@ -7072,9 +7091,7 @@ async fn the_first_heartbeat_after_a_start_carries_the_ipfs_peer_id() {
     assert_eq!(api.ipfs_peer_ids(id), vec![None]);
     let settings = ipfs_settings(16, Vec::new());
     let peer = settings.keypair.public().to_peer_id().to_base58();
-    let _tasks = super::start_tasks(&a.node, Some(settings), &a.stop.subscribe())
-        .await
-        .unwrap();
+    super::start_tasks(&a.node, Some(settings)).await.unwrap();
     for _ in 0..400 {
         if api.ipfs_peer_ids(id).len() > 1 {
             break;
@@ -7149,4 +7166,406 @@ async fn near_the_cap_idle_connections_make_room_for_a_new_peer() {
         .filter(|holder| !*holder.connected.borrow())
         .count();
     assert!(closed >= 4, "{closed}");
+}
+
+// The stop.
+
+/// How long a stop that waits for nothing may take here, on a slow machine.
+const PROMPT: Duration = Duration::from_secs(10);
+
+/// The node's log lines from here on, on this test's thread.
+fn log_lines() -> (Lines, tracing::subscriber::DefaultGuard) {
+    let lines = Lines::default();
+    let written = lines.clone();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter(tracing_subscriber::EnvFilter::new(super::LOG_FILTER))
+            .with_writer(move || written.clone())
+            .finish(),
+    );
+    (lines, guard)
+}
+
+/// Stop the node's tasks with the node's own times, and require that they
+/// all ended by themselves at once.
+async fn stops_promptly(node: &TestNode) {
+    let (lines, _logs) = log_lines();
+    node.stop.send(true).unwrap();
+    tokio::time::timeout(PROMPT, super::stop_node(&node.node, None, super::STOP))
+        .await
+        .expect("a wait did not see the stop")
+        .unwrap();
+    assert!(node.node.tasks.running().is_empty());
+    assert_eq!(lines.text(), "");
+}
+
+/// Wait until `done`, 20 s at most.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never: {what}");
+}
+
+#[tokio::test]
+async fn a_stop_drops_a_copy_that_hangs_and_the_next_start_completes_it() {
+    let api = Arc::new(FakeApi::default());
+    grant_key(&api);
+    let (s3, objects) = fake_s3().await;
+    let store = Uuid::now_v7();
+    // Its members' transfers never move.
+    let stuck = Counted::new(Arc::clone(&objects), Duration::from_hours(1));
+    let mut setup = plain(&api, "a", 1 << 30);
+    setup.backing = Some((store, Arc::clone(&stuck) as Arc<dyn ObjectStore>, None));
+    let a = node(setup).await;
+    let members = many_members(4, 5_000);
+    let cid = upload_collection(&api, &a, &as_members(&members)).await;
+    super::start_tasks(&a.node, None).await.unwrap();
+    eventually("the copy starts", || {
+        stuck.started.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    stops_promptly(&a).await;
+    let persist = Job::Persist { cid: cid.clone() };
+    assert!(a.node.local.catalog.queued().unwrap().contains(&persist));
+    a.node.local.shutdown().await;
+    let TestNode {
+        node: stopped,
+        router,
+        public,
+        root,
+        ..
+    } = a;
+    drop((stopped, router, public));
+    // The next start, on a store that answers.
+    let mut setup = plain(&api, "a", 1 << 30);
+    setup.backing = Some((store, objects, None));
+    setup.root = Some(root);
+    let a = node(setup).await;
+    drain_all(&a.node).await;
+    assert!(a.node.local.catalog.queued().unwrap().is_empty());
+    assert!(s3.keys().contains(&format!("p/v1/{cid}/done")));
+    assert_eq!(
+        api.holding(a.node.node_id, &cid, "backing").as_deref(),
+        Some("live")
+    );
+}
+
+#[tokio::test]
+async fn a_stop_ends_a_syncs_fill_from_a_peer_that_stopped_sending() {
+    let api = Arc::new(FakeApi::default());
+    grant_key(&api);
+    let mut setup = plain(&api, "a", 1 << 30);
+    setup.iroh = true;
+    setup.throttle = Some(Duration::from_hours(1));
+    let a = node(setup).await;
+    let b = iroh_node(&api, "b", 1 << 30, None).await;
+    let cid = uploaded(&api, &a, &bytes_of(91, 1 << 20)).await;
+    drain_all(&a.node).await;
+    super::start_tasks(&b.node, None).await.unwrap();
+    // Connected, and the peer sends nothing.
+    eventually("the fill connects", || {
+        !b.node.rtts.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(b.node.flights.lock().unwrap().len(), 1);
+    assert!(b.node.tasks.running().contains(&"fill"));
+    stops_promptly(&b).await;
+    assert_eq!(
+        b.node.fills.available_permits(),
+        Limits::default().max_fills
+    );
+    assert!(b.node.flights.lock().unwrap().is_empty());
+    assert!(!b.node.local.is_local(&cid).unwrap());
+    tokio::time::timeout(PROMPT, b.node.local.shutdown())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_waits_for_no_call_the_backend_does_not_answer() {
+    let api = Arc::new(FakeApi::default());
+    grant_key(&api);
+    let a = node(plain(&api, "a", 1 << 30)).await;
+    // An entry to check, so that every task has a call to make.
+    let _ = uploaded(&api, &a, &bytes_of(92, 1_000)).await;
+    api.silent_ms.store(3_600_000, Ordering::SeqCst);
+    super::start_tasks(&a.node, None).await.unwrap();
+    // A reader's fill whose lookup hangs too.
+    let unknown = blob_artifact(&bytes_of(93, 10)).cid;
+    let _flight = super::fill::start(&a.node, &unknown, super::fill::Purpose::Read, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        a.node.tasks.running(),
+        [
+            "downloads line",
+            "fill",
+            "hold checks",
+            "importer",
+            "queue",
+            "sync",
+            "timed calls"
+        ]
+    );
+    stops_promptly(&a).await;
+}
+
+#[tokio::test]
+async fn a_task_that_ignores_the_stop_is_named_and_aborted_and_a_listeners_error_is_kept() {
+    /// Whether the task holding it was dropped.
+    struct Dropped(Arc<AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let api = Arc::new(FakeApi::default());
+    grant_key(&api);
+    let a = node(plain(&api, "a", 1 << 30)).await;
+    super::start_tasks(&a.node, None).await.unwrap();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let held = Dropped(Arc::clone(&dropped));
+    // Started by another of the node's tasks, as a sync's fill is.
+    let node = Arc::clone(&a.node);
+    a.node.tasks.spawn("outer", async move {
+        node.tasks.spawn("nested", async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+    });
+    a.node
+        .tasks
+        .spawn_fallible("artifact node", async { anyhow::bail!("the listener") });
+    eventually("the nested task runs", || {
+        a.node.tasks.running().contains(&"nested")
+    })
+    .await;
+    let (lines, logs) = log_lines();
+    a.stop.send(true).unwrap();
+    let times = super::StopTimes {
+        grace: Duration::from_secs(1),
+        ..super::STOP
+    };
+    let ended = tokio::time::timeout(PROMPT, super::stop_node(&a.node, None, times))
+        .await
+        .unwrap();
+    drop(logs);
+    assert_eq!(ended.unwrap_err().to_string(), "the listener");
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(a.node.tasks.running().is_empty());
+    let text = lines.text();
+    assert_eq!(text.matches("artifact node stop timed out").count(), 1);
+    assert!(text.contains(r#"running=["nested"]"#), "{text}");
+    tokio::time::timeout(PROMPT, a.node.local.shutdown())
+        .await
+        .unwrap();
+}
+
+/// The configuration of a cache-only node of `api` under `root`, on
+/// loopback, with no relay and no pkarr server.
+fn loopback_config(
+    api: &FakeApi,
+    root: &Path,
+    listen: SocketAddr,
+) -> (super::config::Config, Uuid) {
+    let node_id = Uuid::now_v7();
+    api.add_node(node_id, "run", None);
+    let config = toml::from_str(&format!(
+        r#"
+        core_origin = "https://core.example.org"
+        node_id = "{node_id}"
+        name = "run"
+        token_file = "/nonexistent"
+        node_key_file = "/nonexistent"
+        listen = "{listen}"
+        iroh_port = 0
+        iroh_relays = []
+        iroh_pkarr_urls = []
+        root = "{}"
+        [local]
+        limit_bytes = 1073741824
+        [public]
+        listen = "127.0.0.1:0"
+        "#,
+        root.display()
+    ))
+    .unwrap();
+    (config, node_id)
+}
+
+#[tokio::test]
+async fn a_node_closes_its_stores_after_a_plain_stop_and_after_an_error() {
+    let api = Arc::new(FakeApi::default());
+    grant_key(&api);
+    let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let taken_iroh = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let free = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    for (listen, iroh_port, serves) in [
+        (free, 0, true),
+        // A listener that does not bind, and an iroh endpoint.
+        (taken.local_addr().unwrap(), 0, false),
+        (free, taken_iroh.local_addr().unwrap().port(), false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut config, node_id) = loopback_config(&api, root.path(), listen);
+        config.iroh_port = iroh_port;
+        let (local, _) = Local::open(root.path(), 1 << 30, false, Duration::from_hours(1))
+            .await
+            .unwrap();
+        let local = Arc::new(local);
+        let backend = api.client(node_id);
+        let identity = super::client::Api(&*backend).identity().await.unwrap();
+        super::check_identity(&identity, &config).unwrap();
+        let serving = Box::pin(super::serve(
+            &config,
+            identity,
+            iroh::SecretKey::from_bytes(&[9; 32]),
+            backend,
+            None,
+            Arc::clone(&local),
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(())
+            },
+        ));
+        let ran = tokio::time::timeout(PROMPT, super::closing(&local, serving))
+            .await
+            .expect("a plain stop is prompt");
+        assert_eq!(ran.is_ok(), serves, "{ran:?}");
+        // Closed, not only dropped: this handle to it is still held.
+        assert!(local.store.blobs().add_slice(b"late").await.is_err());
+    }
+}
+
+// The node's direct iroh address.
+
+#[test]
+fn only_the_relays_and_the_backends_address_are_published() {
+    use iroh::TransportAddr;
+    let relay = TransportAddr::Relay("https://relay.example.org".parse().unwrap());
+    let ip = |address: &str| TransportAddr::Ip(address.parse().unwrap());
+    let direct = ip("203.0.113.9:2043");
+    let all = vec![
+        relay.clone(),
+        ip("10.0.0.5:2043"),
+        ip("192.168.1.2:2043"),
+        ip("169.254.7.7:2043"),
+        ip("[fe80::1]:2043"),
+        ip("[2001:db8::1]:2043"),
+        direct.clone(),
+        // The same address at the port a relay saw, and another one.
+        ip("203.0.113.9:61000"),
+        ip("198.51.100.4:2043"),
+    ];
+    let published = |ipv4: Option<&str>| {
+        DirectAddress::new(ipv4.map(|ip| ip.parse().unwrap()), 2043)
+            .filter()
+            .apply(&all)
+            .into_owned()
+    };
+    assert_eq!(published(Some("203.0.113.9")), [relay.clone(), direct]);
+    // An older backend's identity, or an address that is not public: the
+    // relays alone.
+    assert_eq!(published(None), std::slice::from_ref(&relay));
+    assert_eq!(published(Some("10.0.0.5")), [relay]);
+}
+
+#[tokio::test]
+async fn the_endpoint_announces_the_backends_address_and_follows_it() {
+    let api = Arc::new(FakeApi::default());
+    let mut a = iroh_node(&api, "a", 1 << 30, None).await;
+    let router = a.iroh.take().unwrap();
+    router.shutdown().await.unwrap();
+    // The endpoint made with an address in the node's identity.
+    let direct = DirectAddress::new(Some(Ipv4Addr::new(203, 0, 113, 9)), 2043);
+    let router = super::start_iroh(
+        iroh::SecretKey::from_bytes(&[8; 32]),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        &direct,
+        &[],
+        &[],
+        &a.node.local,
+        Arc::clone(&a.node.readers),
+        8,
+    )
+    .await
+    .unwrap();
+    let endpoint = router.endpoint().clone();
+    let id = a.node.node_id;
+    let identity_file = a.root.path().join(super::IDENTITY_FILE);
+    let followed = Node::new(Parts {
+        node_id: id,
+        name: "a".into(),
+        origin: a.node.origin.clone(),
+        local: Arc::clone(&a.node.local),
+        backing: None,
+        backend: api.client(id),
+        keys: GrantKeyCache::load(None),
+        limits: Limits::default(),
+        endpoint: Some(endpoint.clone()),
+        direct,
+        identity_file: Some(identity_file.clone()),
+        stopped: stopped(),
+        readers: Arc::clone(&a.node.readers),
+    });
+    let first: SocketAddr = "203.0.113.9:2043".parse().unwrap();
+    let second: SocketAddr = "203.0.113.10:2043".parse().unwrap();
+    let private: SocketAddr = "10.0.0.5:2043".parse().unwrap();
+    let announces = |address: SocketAddr| endpoint.addr().ip_addrs().any(|ip| *ip == address);
+    eventually("the first address", || announces(first)).await;
+    let backend_has = |ipv4: Option<Ipv4Addr>| {
+        api.state.lock().unwrap().nodes.get_mut(&id).unwrap().ipv4 = ipv4;
+    };
+    // Unchanged, nothing is written.
+    backend_has(Some(Ipv4Addr::new(203, 0, 113, 9)));
+    followed.refresh_address().await.unwrap();
+    assert!(!identity_file.exists());
+    // Another one replaces it, and is kept for a start without the backend.
+    backend_has(Some(Ipv4Addr::new(203, 0, 113, 10)));
+    followed.refresh_address().await.unwrap();
+    eventually("the second address", || {
+        announces(second) && !announces(first)
+    })
+    .await;
+    api.down.store(true, Ordering::SeqCst);
+    assert!(followed.refresh_address().await.is_err());
+    let kept = super::identity(&*api.client(id), &identity_file)
+        .await
+        .unwrap();
+    assert_eq!(kept.ipv4, Some(Ipv4Addr::new(203, 0, 113, 10)));
+    assert!(announces(second));
+    api.down.store(false, Ordering::SeqCst);
+    // One that is not public is not used, and warned of once.
+    let (lines, logs) = log_lines();
+    backend_has(Some(Ipv4Addr::new(10, 0, 0, 5)));
+    followed.refresh_address().await.unwrap();
+    followed.refresh_address().await.unwrap();
+    drop(logs);
+    assert_eq!(lines.text().matches("not a public one").count(), 1);
+    eventually("no address", || !announces(second)).await;
+    assert!(!announces(private));
+    assert_eq!(followed.direct.get(), None);
+    router.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_peer_list_at_its_cap_is_warned_of_once() {
+    let api = Arc::new(FakeApi::default());
+    let a = node(plain(&api, "a", 1 << 30)).await;
+    let (lines, _logs) = log_lines();
+    let warned = || lines.text().matches("as many nodes as one answer").count();
+    assert!(super::fill::peers(&a.node).await.is_empty());
+    assert_eq!(warned(), 0);
+    for n in 0..ghostrack_artifact_wire::MAX_PEERS {
+        api.add_node(Uuid::now_v7(), &format!("n{n}"), None);
+    }
+    for _ in 0..2 {
+        *a.node.peers.lock().unwrap() = None;
+        assert_eq!(super::fill::peers(&a.node).await.len(), 256);
+    }
+    assert_eq!(warned(), 1);
 }

@@ -591,42 +591,54 @@ pub async fn until(stopped: &mut watch::Receiver<bool>) {
     let _ = stopped.wait_for(|stop| *stop).await;
 }
 
-/// The node's loops until it stops: the queue, heartbeats, grant keys,
-/// the store's orphans, the deletions, and the sync with its hold checks
-/// ([`super::sync`]), woken at once by a heartbeat that follows an outage.
-pub async fn run_loops(node: Arc<Node>, mut stopped: watch::Receiver<bool>) {
-    let queue = {
-        let node = Arc::clone(&node);
-        let mut stopped = stopped.clone();
-        tokio::spawn(async move {
-            // Passes in a row the backend did not answer.
-            let mut down = 0_u32;
-            loop {
-                match drain(&node).await {
-                    Ok(true) => down = 0,
-                    Ok(false) => {
-                        // The queue waits as a whole, its first job still
-                        // due; new jobs do not wake it.
-                        tokio::select! {
-                            () = tokio::time::sleep(backoff(down.min(6))) => {}
-                            () = until(&mut stopped) => return,
-                        }
-                        down = down.saturating_add(1);
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = %format!("{error:#}"), "the artifact node's queue failed");
-                    }
-                }
-                tokio::select! {
-                    () = node.queue_wake.notified() => {}
-                    () = tokio::time::sleep(IDLE) => {}
-                    () = until(&mut stopped) => return,
-                }
+/// The queue until the node stops. A stop drops the job in progress, a
+/// copy to the backing store too: a job is done only once its outcome is
+/// known, so it stays queued for the next start.
+pub async fn run(node: Arc<Node>, mut stopped: watch::Receiver<bool>) {
+    tokio::select! {
+        () = passes(&node) => {}
+        () = until(&mut stopped) => {}
+    }
+}
+
+/// The queue's passes, one after the other, without end.
+async fn passes(node: &Node) {
+    // Passes in a row the backend did not answer.
+    let mut down = 0_u32;
+    loop {
+        match drain(node).await {
+            Ok(true) => down = 0,
+            Ok(false) => {
+                // The queue waits as a whole, its first job still due; new
+                // jobs do not wake it.
+                tokio::time::sleep(backoff(down.min(6))).await;
+                down = down.saturating_add(1);
+                continue;
             }
-        })
-    };
-    let sync = tokio::spawn(super::sync::run(Arc::clone(&node), stopped.clone()));
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "the artifact node's queue failed");
+            }
+        }
+        tokio::select! {
+            () = node.queue_wake.notified() => {}
+            () = tokio::time::sleep(IDLE) => {}
+        }
+    }
+}
+
+/// The node's timed calls until it stops: heartbeats, the grant keys and
+/// the node's address, the store's orphans and the deletions. A heartbeat
+/// that follows an outage wakes the sync ([`super::sync`]). A stop drops the
+/// call in progress.
+pub async fn run_timed(node: Arc<Node>, mut stopped: watch::Receiver<bool>) {
+    tokio::select! {
+        () = timed(&node) => {}
+        () = until(&mut stopped) => {}
+    }
+}
+
+/// The timed calls, without end.
+async fn timed(node: &Node) {
     let mut backend_down = false;
     let mut heartbeat = tokio::time::interval(super::HEARTBEAT);
     let mut keys = tokio::time::interval(super::GRANT_KEYS);
@@ -651,20 +663,20 @@ pub async fn run_loops(node: Arc<Node>, mut stopped: watch::Receiver<bool>) {
                 if let Err(error) = node.refresh_keys().await {
                     tracing::info!(%error, "grant keys not refreshed");
                 }
+                if let Err(error) = node.refresh_address().await {
+                    tracing::info!(%error, "the node's address was not refreshed");
+                }
             }
             _ = orphan_sweep.tick() => {
-                if let Err(error) = orphans(&node).await {
+                if let Err(error) = orphans(node).await {
                     tracing::info!(error = %format!("{error:#}"), "the store's orphaned copies were not listed");
                 }
             }
             _ = deletion_sweep.tick() => {
-                if let Err(error) = deletions(&node).await {
+                if let Err(error) = deletions(node).await {
                     tracing::info!(error = %format!("{error:#}"), "the released artifacts to delete were not listed");
                 }
             }
-            () = until(&mut stopped) => break,
         }
     }
-    let _ = queue.await;
-    let _ = sync.await;
 }
