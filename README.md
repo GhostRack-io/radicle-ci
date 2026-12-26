@@ -68,7 +68,9 @@ each start.
 
 Each is a GhostRack NixOS container with the guest module of
 [nixos-ghostrack](https://github.com/GhostRack-io/nixos-ghostrack), whose
-nixpkgs this flake follows. A deploy names the full hash of a commit:
+nixpkgs this flake follows. The `refresh-lock` workflow takes its newest
+commit every day, once all three machines build with it. A deploy names the
+full hash of a commit:
 
 ```sh
 ghost nixos deploy INSTANCE --flake-ref github:GhostRack-io/radicle-ci/REV#radicle-seed

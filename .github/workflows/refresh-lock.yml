@@ -1,0 +1,85 @@
+name: Refresh the flake lock
+# nixos-ghostrack publishes a nixpkgs after its container image passed its
+# tests. This follows it: build the machines with the new lock, then commit
+# the lock. Machines change only when someone deploys them.
+on:
+  schedule:
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: refresh-lock-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.repository == 'GhostRack-io/radicle-ci'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      lock: ${{ steps.update.outputs.lock }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - name: Update the nixos-ghostrack input
+        id: update
+        run: |
+          nix flake update nixos-ghostrack
+          if git diff --quiet -- flake.lock; then
+            echo "The lock is current." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "lock=$(base64 --wrap=0 flake.lock)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check the flake
+        run: nix flake check
+  build:
+    needs: update
+    if: needs.update.outputs.lock != ''
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        machine: [radicle-seed, radicle-ci, radicle-artifact]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - name: Build the machine with the new lock
+        env:
+          LOCK: ${{ needs.update.outputs.lock }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          base64 --decode <<< "$LOCK" > flake.lock
+          nix build --no-link --no-update-lock-file --print-build-logs \
+            ".#nixosConfigurations.$MACHINE.config.system.build.toplevel"
+  publish:
+    needs: [update, build]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+      # The push fails when the branch moved meanwhile. The next run retries.
+      - name: Commit the built lock
+        env:
+          LOCK: ${{ needs.update.outputs.lock }}
+        run: |
+          base64 --decode <<< "$LOCK" > flake.lock
+          revision=$(jq -er '.nodes["nixos-ghostrack"].locked.rev' flake.lock)
+          nixpkgs=$(jq -er '.nodes.nixpkgs.locked.rev' flake.lock)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --message "Refresh nixos-ghostrack to $revision" \
+            --message "nixpkgs is $nixpkgs." -- flake.lock
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
