@@ -21,6 +21,7 @@ pub mod client;
 pub mod config;
 pub mod dial;
 pub mod fill;
+pub mod idle;
 pub mod ipfs;
 pub mod local;
 pub mod p2p;
@@ -471,7 +472,8 @@ fn provider_events(
 
 /// The node's iroh endpoint and the iroh-blobs protocol serving its store
 /// read only, its requests bounded by `readers` and its connections by
-/// `max_connections` ([`provider_events`]).
+/// `max_connections` ([`provider_events`]); quiet ones are closed
+/// ([`idle`]).
 ///
 /// # Errors
 /// The endpoint does not bind, or a relay or pkarr URL does not parse.
@@ -547,7 +549,7 @@ pub async fn start_iroh_throttled(
         Some(provider_events(readers, max_connections, throttle)),
     );
     Ok(IrohRouter::builder(endpoint)
-        .accept(iroh_blobs::ALPN, blobs)
+        .accept(iroh_blobs::ALPN, idle::Quiet::new(blobs, idle::IDLE))
         .spawn())
 }
 
