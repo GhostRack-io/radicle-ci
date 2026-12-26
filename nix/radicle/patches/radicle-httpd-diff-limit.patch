@@ -1,0 +1,136 @@
+--- a/explorer/crates/radicle-httpd/src/api/error.rs
++++ b/explorer/crates/radicle-httpd/src/api/error.rs
+@@ -12,6 +12,10 @@
+     #[error("entity not found")]
+     NotFound,
+ 
++    /// The diff touches more file content than a response may carry.
++    #[error("diff too large to display")]
++    DiffTooLarge,
++
+     /// A blocking task failed to complete.
+     #[error(transparent)]
+     Task(#[from] tokio::task::JoinError),
+@@ -110,6 +114,7 @@
+         let message = self.to_string();
+         let (status, msg) = match self {
+             Error::NotFound => (StatusCode::NOT_FOUND, None),
++            Error::DiffTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, Some(message)),
+             Error::CobStore(e @ radicle::cob::store::Error::NotFound(_, _)) => {
+                 (StatusCode::NOT_FOUND, Some(e.to_string()))
+             }
+--- a/explorer/crates/radicle-httpd/src/api/v1/repos.rs
++++ b/explorer/crates/radicle-httpd/src/api/v1/repos.rs
+@@ -30,6 +30,12 @@
+ 
+ const MAX_BODY_LIMIT: usize = 4_194_304;
+ 
++/// Most bytes of file content a diff may touch, old and new versions together.
++///
++/// A diff response carries the full contents of every file it touches, and
++/// takes many times that in memory while it is built.
++const MAX_DIFF_BYTES: u64 = 10 * 1024 * 1024;
++
+ pub fn router(ctx: Context) -> Router {
+     let router = Router::new()
+         .route("/repos", get(repo_root_handler))
+@@ -500,6 +506,37 @@
+     }
+ }
+ 
++/// Refuse a diff that touches more than [`MAX_DIFF_BYTES`] of file content.
++///
++/// Compares the trees and reads object headers only, so refusing a huge diff
++/// is cheap. Without a `base`, `head` is compared with its first parent.
++fn check_diff_size(path: &std::path::Path, base: Option<Oid>, head: Oid) -> Result<(), Error> {
++    let repo = radicle::git::raw::Repository::open(path)?;
++    let head = repo.find_commit(head.into())?;
++    let base = match base {
++        Some(base) => Some(repo.find_commit(base.into())?.tree()?),
++        None if head.parent_count() > 0 => Some(head.parent(0)?.tree()?),
++        None => None,
++    };
++    let diff = repo.diff_tree_to_tree(base.as_ref(), Some(&head.tree()?), None)?;
++    let odb = repo.odb()?;
++
++    let mut bytes: u64 = 0;
++    for delta in diff.deltas() {
++        for file in [delta.old_file(), delta.new_file()] {
++            // The absent side of an added or deleted file, and submodules,
++            // have no object here.
++            if let Ok((len, _)) = odb.read_header(file.id()) {
++                bytes = bytes.saturating_add(len as u64);
++            }
++        }
++        if bytes > MAX_DIFF_BYTES {
++            return Err(Error::DiffTooLarge);
++        }
++    }
++    Ok(())
++}
++
+ /// Get repo commit.
+ /// `GET /repos/:rid/commits/:sha`
+ async fn commit_handler(
+@@ -508,10 +545,11 @@
+ ) -> impl IntoResponse {
+     let rid = ctx.resolve_repo(&rid)?;
+     let response = api::blocking(move || {
+-        let (repo, _) = ctx.repo(rid)?;
+-        let repo = Repository::open(repo.path())?;
++        let (storage, _) = ctx.repo(rid)?;
++        let repo = Repository::open(storage.path())?;
+         let commit = repo.commit(sha)?;
+ 
++        check_diff_size(storage.path(), None, commit.id)?;
+         let diff = repo.diff_commit(commit.id)?;
+         let glob = Glob::all_heads().branches().and(Glob::all_remotes());
+         let branches: Vec<String> = repo
+@@ -582,6 +620,7 @@
+         let repo = Repository::open(storage.path())?;
+         let base = repo.commit(base)?;
+         let commit = repo.commit(oid)?;
++        check_diff_size(storage.path(), Some(base.id), commit.id)?;
+         let diff = repo.diff(base.id, commit.id)?;
+         let mut files: HashMap<Oid, BlobRef<'_>> = HashMap::new();
+         diff.files().for_each(|file_diff| match file_diff {
+@@ -2614,6 +2653,39 @@
+         assert_eq!(ids, vec![head.to_string(), feature.to_string()]);
+     }
+ 
++    /// A commit or diff over the limit is refused, one at the limit is served.
++    #[tokio::test]
++    async fn test_repos_diff_too_large() {
++        let tmp = tempfile::tempdir().unwrap();
++        let ctx = seed(tmp.path());
++        let limit = super::MAX_DIFF_BYTES as usize;
++        let [fits, too_large] = [limit, limit + 1].map(|len| {
++            let rid = RID.parse::<radicle::identity::RepoId>().unwrap();
++            let repo = ctx.profile().storage.repository(rid).unwrap();
++            let raw = &repo.backend;
++            let parent = raw.find_commit(HEAD.parse().unwrap()).unwrap();
++            let parent_tree = parent.tree().unwrap();
++            let blob = raw.blob(&vec![b'a'; len]).unwrap();
++            let mut tree = raw.treebuilder(Some(&parent_tree)).unwrap();
++            tree.insert("LARGE", blob, 0o100644).unwrap();
++            let tree = raw.find_tree(tree.write().unwrap()).unwrap();
++            let author = parent.author();
++            raw.commit(None, &author, &author, "Large\n", &tree, &[&parent])
++                .unwrap()
++        });
++        let app = super::router(ctx);
++
++        for (oid, status) in [
++            (fits, StatusCode::OK),
++            (too_large, StatusCode::PAYLOAD_TOO_LARGE),
++        ] {
++            let response = get(&app, format!("/repos/{RID}/commits/{oid}")).await;
++            assert_eq!(response.status(), status);
++            let response = get(&app, format!("/repos/{RID}/diff/{HEAD}/{oid}")).await;
++            assert_eq!(response.status(), status);
++        }
++    }
++
+     #[tokio::test]
+     async fn test_repos_diff_stats() {
+         let tmp = tempfile::tempdir().unwrap();

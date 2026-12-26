@@ -1,0 +1,49 @@
+diff --git a/explorer/crates/radicle-httpd/src/api/v1/repos.rs b/explorer/crates/radicle-httpd/src/api/v1/repos.rs
+index a25411c..36af465 100644
+--- a/explorer/crates/radicle-httpd/src/api/v1/repos.rs
++++ b/explorer/crates/radicle-httpd/src/api/v1/repos.rs
+@@ -270,6 +270,7 @@ mod listing {
+         let search_sort = match (&show, sort) {
+             (RepoQuery::All, RepoSort::Activity) => Some(SortField::HeadCommitterTime),
+             (RepoQuery::All, RepoSort::Seeding) => Some(SortField::SeedingCount),
++            (RepoQuery::All, RepoSort::Rid) => Some(SortField::Id),
+             _ => None,
+         };
+         if let (Some(field), Some(client)) = (search_sort, ctx.search()) {
+diff --git a/explorer/crates/radicle-search/src/query.rs b/explorer/crates/radicle-search/src/query.rs
+index 3fa8782..d0b7a4d 100644
+--- a/explorer/crates/radicle-search/src/query.rs
++++ b/explorer/crates/radicle-search/src/query.rs
+@@ -22,6 +22,8 @@ pub enum SearchError {
+ pub enum SortField {
+     HeadCommitterTime,
+     SeedingCount,
++    /// Repository ID, ascending: the stable default order of a full listing.
++    Id,
+ }
+ 
+ impl SortField {
+@@ -29,6 +31,14 @@ impl SortField {
+         match self {
+             Self::HeadCommitterTime => repo::FIELD_HEAD_COMMITTER_TIME,
+             Self::SeedingCount => repo::FIELD_SEEDING_COUNT,
++            Self::Id => repo::Document::PRIMARY_KEY,
++        }
++    }
++
++    fn direction(self) -> &'static str {
++        match self {
++            Self::Id => "asc",
++            Self::HeadCommitterTime | Self::SeedingCount => "desc",
+         }
+     }
+ }
+@@ -70,7 +80,7 @@ impl SearchClient {
+         offset: usize,
+         limit: usize,
+     ) -> Result<Vec<RepoId>, SearchError> {
+-        let sort_clause = format!("{}:desc", sort.field());
++        let sort_clause = format!("{}:{}", sort.field(), sort.direction());
+         let sort_attrs = [sort_clause.as_str()];
+         let attrs = ["rid"];
+ 

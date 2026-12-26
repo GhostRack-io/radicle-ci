@@ -1,0 +1,15 @@
+diff --git a/explorer/src/views/nodes/ReposView.svelte b/explorer/src/views/nodes/ReposView.svelte
+index 6118321..9f02e5b 100644
+--- a/explorer/src/views/nodes/ReposView.svelte
++++ b/explorer/src/views/nodes/ReposView.svelte
+@@ -65,7 +65,9 @@
+   ) {
+     const repos = await fetchRepoInfos(
+       baseUrl,
+-      { show, perPage, page },
++      show === "all"
++        ? { show, perPage, page, sort: "activity" }
++        : { show, perPage, page },
+       undefined,
+       newActivitySession(),
+     );
