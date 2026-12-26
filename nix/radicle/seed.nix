@@ -259,6 +259,8 @@ in
             routingMaxSize = 1000;
             routingMaxAge = 604800;
             gossipMaxAge = 1209600;
+            # Seconds between relays of one node's inventory (up to 65 KB per peer).
+            inventoryRelayInterval = 300;
             fetchConcurrency = 4;
             maxOpenFiles = 65536;
             rate = {

@@ -35,6 +35,11 @@ let
     "nginx streams /raw/ without temporary files" =
       lib.hasInfix "proxy_max_temp_file_size 0;" rawLocation;
 
+    # Without it, a node that announces its inventory every few seconds costs
+    # tens of Mbit/s: each one goes to every peer.
+    "the node limits how often it relays an inventory" =
+      (config.services.radicle.settings.node.limits.inventoryRelayInterval or 0) > 0;
+
     "Meilisearch's indexing memory and threads are bounded" =
       config.services.meilisearch.settings ? max_indexing_memory
       && config.services.meilisearch.settings ? max_indexing_threads;

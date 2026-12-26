@@ -24,6 +24,9 @@ in
           # every announcement a subscribing peer is sent (minutes at a time on
           # a busy seed).
           ./patches/heartwood-public-repos.patch
+          # Limit how often one node's inventory is relayed, and our own sent:
+          # limits.inventoryRelayInterval, off by default.
+          ./patches/heartwood-inventory-relay-interval.patch
         ];
       });
 
