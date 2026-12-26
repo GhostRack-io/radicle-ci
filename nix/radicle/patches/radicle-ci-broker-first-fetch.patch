@@ -1,0 +1,427 @@
+Subject: [PATCH] Ignore a fetch that brings a delegate's namespace for the first time
+
+A clone lists every ref as created, so a node that seeds an existing
+repository, or a broker on a new node, triggered a run for every branch,
+tag and patch it already had.
+
+When the updates of a `RefsFetched` event create the `rad/sigrefs` of
+one of the repository's delegates, the refs of every namespace whose
+`rad/sigrefs` the fetch created now make no CI event. That covers the
+whole of the repository's first fetch on this node (a clone applies only
+with at least the identity's threshold of delegates, and every namespace
+in it is new), and the namespaces of a delegate this node had not fetched
+before, with any other new namespace fetched with it. Updates of the
+namespaces the node already had still trigger, also in such a fetch: a
+pull can bring the changes of every namespace since the last one. A new
+contributor's first patch creates the `rad/sigrefs` of a namespace that
+is no delegate's, so it still triggers. When the delegates cannot be
+read, the new namespaces count as a first fetch and a warning is logged.
+One log line is written per such fetch, with the number of refs ignored.
+
+--- a/src/ci_event.rs
++++ b/src/ci_event.rs
+@@ -16,7 +16,7 @@
+     node::{Event, NodeId},
+     prelude::RepoId,
+     storage::{
+-        ReadStorage, RefUpdate, RepositoryError,
++        ReadRepository, ReadStorage, RefUpdate, RepositoryError,
+         refs::{Refs, RefsAt, SignedRefs},
+     },
+ };
+@@ -292,12 +292,20 @@
+         profile: &Profile,
+         unhandled: &mut HashSet<NodeEventKind>,
+     ) -> Result<Vec<Self>, CiEventError> {
++        // The namespaces whose refs are history, not changes.
++        let mut first_fetched: Vec<PublicKey> = vec![];
+         let (rid, updates) = match event {
+             Event::RefsFetched {
+                 remote: _,
+                 rid,
+                 updated,
+-            } => (*rid, updated),
++            } => {
++                if let Some((why, namespaces)) = first_fetch(profile, rid, updated) {
++                    logger::first_fetch_ignored(rid, refs_in(updated, &namespaces), &why);
++                    first_fetched = namespaces;
++                }
++                (*rid, updated)
++            }
+             Event::LocalRefsAnnounced {
+                 rid,
+                 refs,
+@@ -372,6 +380,9 @@
+ 
+         let mut events = vec![];
+         for update in updates {
++            if !first_fetched.is_empty() && in_namespaces(update, &first_fetched) {
++                continue;
++            }
+             let e = match update {
+                 RefUpdate::Created { name, oid } => {
+                     let origin = originator(name.to_namespaced().unwrap())?;
+@@ -428,6 +439,84 @@
+     }
+ }
+ 
++/// Why the refs of a fetch's new namespaces trigger no CI.
++#[derive(Debug, Eq, PartialEq)]
++pub enum FirstFetch {
++    /// It created a delegate's `rad/sigrefs`.
++    Delegate,
++    /// It created a `rad/sigrefs`, and the repository's delegates could
++    /// not be read.
++    Unread(String),
++}
++
++/// The namespaces a fetch brought this node for the first time, if one of
++/// them is a delegate's: the repository's first fetch here (a clone, which
++/// carries at least the identity's threshold of delegates and in which
++/// every namespace is new), or a delegate this node had not fetched
++/// before. A fetch lists every ref of a new namespace as created, though
++/// they describe the repository's history rather than changes, so they
++/// trigger no CI. Updates of the namespaces this node already had still
++/// do. When the delegates cannot be read, the new namespaces count as a
++/// first fetch.
++fn first_fetch(
++    profile: &Profile,
++    rid: &RepoId,
++    updated: &[RefUpdate],
++) -> Option<(FirstFetch, Vec<PublicKey>)> {
++    let created: Vec<PublicKey> = updated
++        .iter()
++        .filter_map(|update| match update {
++            RefUpdate::Created { name, .. } => sigrefs_owner(name),
++            _ => None,
++        })
++        .collect();
++    if created.is_empty() {
++        return None;
++    }
++    let repo = match profile.storage.repository(*rid) {
++        Ok(repo) => repo,
++        Err(err) => return Some((FirstFetch::Unread(err.to_string()), created)),
++    };
++    let delegates = match repo.delegates() {
++        Ok(delegates) => delegates,
++        Err(err) => return Some((FirstFetch::Unread(err.to_string()), created)),
++    };
++    let has_delegate = delegates.iter().any(|delegate| created.contains(delegate.as_key()));
++    has_delegate.then_some((FirstFetch::Delegate, created))
++}
++
++/// The namespace whose `rad/sigrefs` `name` is, if it is one.
++fn sigrefs_owner(name: &RefString) -> Option<PublicKey> {
++    let namespaced = name.to_namespaced()?;
++    if namespaced.strip_namespace().as_str() != "refs/rad/sigrefs" {
++        return None;
++    }
++    PublicKey::from_namespaced(&namespaced).ok()
++}
++
++/// Whether `update` changes a ref in one of `namespaces`.
++fn in_namespaces(update: &RefUpdate, namespaces: &[PublicKey]) -> bool {
++    let name = match update {
++        RefUpdate::Created { name, .. }
++        | RefUpdate::Updated { name, .. }
++        | RefUpdate::Deleted { name, .. }
++        | RefUpdate::Skipped { name, .. } => name,
++    };
++    name.to_namespaced()
++        .and_then(|namespaced| PublicKey::from_namespaced(&namespaced).ok())
++        .is_some_and(|key| namespaces.contains(&key))
++}
++
++/// How many refs of `namespaces` a fetch changed (skipped ones aside).
++fn refs_in(updated: &[RefUpdate], namespaces: &[PublicKey]) -> usize {
++    updated
++        .iter()
++        .filter(|update| {
++            !matches!(update, RefUpdate::Skipped { .. }) && in_namespaces(update, namespaces)
++        })
++        .count()
++}
++
+ fn originator(name: Namespaced) -> Result<PublicKey, CiEventError> {
+     PublicKey::from_namespaced(&name).map_err(|err| CiEventError::key_from_namespaced(&name, err))
+ }
+@@ -884,6 +973,230 @@
+             ]
+         );
+     }
++
++    fn namespaced_ref(nid: &PublicKey, name: &str) -> RefString {
++        ref_string(&format!("refs/namespaces/{nid}/{name}")).unwrap()
++    }
++
++    #[test]
++    fn first_fetch_of_delegate_triggers_nothing() -> TestResult<()> {
++        let mock_node = MockNode::new()?;
++        let profile = mock_node.profile()?;
++        let project = mock_node.node().project();
++        let delegate = profile.public_key;
++        let event = Event::RefsFetched {
++            remote: nid(),
++            rid: project.id,
++            updated: vec![
++                RefUpdate::Created {
++                    name: namespaced_ref(&delegate, "refs/rad/sigrefs"),
++                    oid: oid(),
++                },
++                RefUpdate::Created {
++                    name: namespaced_ref(&delegate, "refs/tags/v1.0.0"),
++                    oid: oid(),
++                },
++                RefUpdate::Created {
++                    name: namespaced_ref(&delegate, "refs/heads/main"),
++                    oid: oid(),
++                },
++                RefUpdate::Created {
++                    name: namespaced_ref(&delegate, &format!("refs/heads/patches/{PATCH_ID}")),
++                    oid: oid(),
++                },
++            ],
++        };
++        let result = CiEvent::from_node_event(&event, &profile, &mut HashSet::new())?;
++        assert_eq!(result, vec![]);
++        Ok(())
++    }
++
++    #[test]
++    fn new_contributor_namespace_still_triggers() -> TestResult<()> {
++        let mock_node = MockNode::new()?;
++        let profile = mock_node.profile()?;
++        let project = mock_node.node().project();
++        let contributor = nid();
++        let event = Event::RefsFetched {
++            remote: nid(),
++            rid: project.id,
++            updated: vec![
++                RefUpdate::Created {
++                    name: namespaced_ref(&contributor, "refs/rad/sigrefs"),
++                    oid: oid(),
++                },
++                RefUpdate::Created {
++                    name: namespaced_ref(&contributor, &format!("refs/heads/patches/{PATCH_ID}")),
++                    oid: oid(),
++                },
++            ],
++        };
++        let result = CiEvent::from_node_event(&event, &profile, &mut HashSet::new())?;
++        assert_eq!(
++            result,
++            vec![CiEvent::V1(CiEventV1::PatchCreated {
++                from_node: contributor,
++                repo: project.id,
++                patch: PatchId::from_str(PATCH_ID).unwrap(),
++                new_tip: oid(),
++            })]
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn updated_delegate_sigrefs_triggers() -> TestResult<()> {
++        let mock_node = MockNode::new()?;
++        let profile = mock_node.profile()?;
++        let project = mock_node.node().project();
++        let delegate = profile.public_key;
++        let old = oid_from("0000000000000000000000000000000000000001");
++        let event = Event::RefsFetched {
++            remote: nid(),
++            rid: project.id,
++            updated: vec![
++                RefUpdate::Updated {
++                    name: namespaced_ref(&delegate, "refs/rad/sigrefs"),
++                    old,
++                    new: oid(),
++                },
++                RefUpdate::Updated {
++                    name: namespaced_ref(&delegate, "refs/heads/main"),
++                    old,
++                    new: oid(),
++                },
++            ],
++        };
++        let result = CiEvent::from_node_event(&event, &profile, &mut HashSet::new())?;
++        assert_eq!(
++            result,
++            vec![CiEvent::V1(CiEventV1::BranchUpdated {
++                from_node: delegate,
++                repo: project.id,
++                branch: plain_main(),
++                tip: oid(),
++                old_tip: old,
++            })]
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn known_namespaces_in_first_fetch_of_delegate_still_trigger() -> TestResult<()> {
++        let mock_node = MockNode::new()?;
++        let profile = mock_node.profile()?;
++        let project = mock_node.node().project();
++        let delegate = profile.public_key;
++        let known = nid();
++        let new_contributor =
++            NodeId::from_str("z6MkiB8T5cBEQHnrs2MgjMVqvpSVj42X81HjKfFi2XBoMbtr").unwrap();
++        let old = oid_from("0000000000000000000000000000000000000001");
++        let event = Event::RefsFetched {
++            remote: nid(),
++            rid: project.id,
++            updated: vec![
++                RefUpdate::Updated {
++                    name: namespaced_ref(&known, "refs/rad/sigrefs"),
++                    old,
++                    new: oid(),
++                },
++                RefUpdate::Updated {
++                    name: namespaced_ref(&known, "refs/heads/main"),
++                    old,
++                    new: oid(),
++                },
++                RefUpdate::Created {
++                    name: namespaced_ref(&known, "refs/tags/v2.0.0"),
++                    oid: oid(),
++                },
++                RefUpdate::Created {
++                    name: namespaced_ref(&delegate, "refs/rad/sigrefs"),
++                    oid: oid(),
++                },
++                RefUpdate::Created {
++                    name: namespaced_ref(&delegate, "refs/heads/main"),
++                    oid: oid(),
++                },
++                RefUpdate::Created {
++                    name: namespaced_ref(&new_contributor, "refs/rad/sigrefs"),
++                    oid: oid(),
++                },
++                RefUpdate::Created {
++                    name: namespaced_ref(
++                        &new_contributor,
++                        &format!("refs/heads/patches/{PATCH_ID}"),
++                    ),
++                    oid: oid(),
++                },
++            ],
++        };
++        let result = CiEvent::from_node_event(&event, &profile, &mut HashSet::new())?;
++        assert_eq!(
++            result,
++            vec![
++                CiEvent::V1(CiEventV1::BranchUpdated {
++                    from_node: known,
++                    repo: project.id,
++                    branch: plain_main(),
++                    tip: oid(),
++                    old_tip: old,
++                }),
++                CiEvent::V1(CiEventV1::TagCreated {
++                    from_node: known,
++                    repo: project.id,
++                    tag: ref_string("v2.0.0").unwrap().into(),
++                    tip: oid(),
++                }),
++            ]
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn first_fetch_of_unknown_repository_triggers_nothing() -> TestResult<()> {
++        let mock_node = MockNode::new()?;
++        let profile = mock_node.profile()?;
++        let updated = vec![
++            RefUpdate::Created {
++                name: namespaced_ref(&nid(), "refs/rad/sigrefs"),
++                oid: oid(),
++            },
++            RefUpdate::Created {
++                name: namespaced_ref(&nid(), "refs/tags/v1.0.0"),
++                oid: oid(),
++            },
++        ];
++        assert!(matches!(
++            first_fetch(&profile, &rid(), &updated),
++            Some((FirstFetch::Unread(_), namespaces)) if namespaces == vec![nid()]
++        ));
++        let event = Event::RefsFetched {
++            remote: nid(),
++            rid: rid(),
++            updated,
++        };
++        let result = CiEvent::from_node_event(&event, &profile, &mut HashSet::new())?;
++        assert_eq!(result, vec![]);
++        Ok(())
++    }
++
++    #[test]
++    fn sigrefs_owner_of_refs() {
++        let key = nid();
++        assert_eq!(
++            sigrefs_owner(&namespaced_ref(&key, "refs/rad/sigrefs")),
++            Some(key)
++        );
++        assert_eq!(sigrefs_owner(&namespaced_ref(&key, "refs/rad/id")), None);
++        assert_eq!(
++            sigrefs_owner(&namespaced_ref(&key, "refs/heads/main")),
++            None
++        );
++        assert_eq!(
++            sigrefs_owner(&ref_string("refs/rad/sigrefs").unwrap()),
++            None
++        );
++    }
+ }
+ 
+ #[derive(Debug, Eq, PartialEq)]
+--- a/src/logger.rs
++++ b/src/logger.rs
+@@ -13,7 +13,7 @@
+ 
+ use crate::{
+     adapter::Adapter,
+-    ci_event::CiEvent,
++    ci_event::{CiEvent, FirstFetch},
+     ci_event_source::{CiEventSource, CiEventSourceError},
+     config::Config,
+     db::{QueueId, QueuedCiEvent},
+@@ -130,6 +130,7 @@
+     CiEventSourceDisconnected,
+     CiEventSourceEnd,
+     CiEventSourceGotEvents,
++    CiEventFirstFetchIgnored,
+     CibConfig,
+     CibEndFailure,
+     CibEndSuccess,
+@@ -385,6 +386,28 @@
+     );
+ }
+ 
++pub fn first_fetch_ignored(rid: &RepoId, refs: usize, why: &FirstFetch) {
++    match why {
++        FirstFetch::Delegate => info!(
++            msg_id = ?Id::CiEventFirstFetchIgnored,
++            kind = %Kind::GotEvent,
++            %rid,
++            refs,
++            reason = "delegate",
++            "first fetch of a delegate's refs on this node triggers no CI"
++        ),
++        FirstFetch::Unread(error) => warn!(
++            msg_id = ?Id::CiEventFirstFetchIgnored,
++            kind = %Kind::GotEvent,
++            %rid,
++            refs,
++            reason = "delegates unread",
++            error = %error,
++            "a fetch created a namespace and the delegates could not be read; its new namespaces trigger no CI"
++        ),
++    }
++}
++
+ pub fn ci_event_source_disconnected() {
+     debug!(
+         msg_id = ?Id::CiEventSourceDisconnected,

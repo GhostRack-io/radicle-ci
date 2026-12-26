@@ -1,0 +1,256 @@
+Subject: [PATCH] Wait for events while every queued one waits
+
+The queue loop waited on the event channel only when the queue was
+empty, and slept only when as many adapters ran as allowed. While every
+queued event was for a repository with a run in progress, or after a
+shutdown request while adapters still ran, it reloaded the queue in a
+busy loop at 100% of a core.
+
+The loop now goes on at once only after a turn that picked an event, or
+that reaped a finished run while events are queued, since the next turn
+may pick the next event of that run's repository. Otherwise it waits on
+the event channel (with its timeout), or sleeps. A wakeup drains the
+channel, since one reload of the queue covers every notification sent
+before it. The loop's exit condition is checked first, so an idle
+shutdown does not sleep.
+
+--- a/src/notif.rs
++++ b/src/notif.rs
+@@ -41,6 +41,12 @@
+     pub fn wait_for_notification(&self) -> Result<(), RecvTimeoutError> {
+         self.receiver.recv_timeout(self.max_wait)
+     }
++
++    /// Discard the notifications already sent: the receiver reads the
++    /// current state anyway, so one wakeup stands for all of them.
++    pub fn drain(&self) {
++        while self.receiver.try_recv().is_ok() {}
++    }
+ }
+ 
+ /// Notification channel.
+@@ -102,3 +108,21 @@
+     #[error("error sending to channel")]
+     Send(#[source] std::sync::mpsc::SendError<()>),
+ }
++
++#[cfg(test)]
++mod test {
++    use super::*;
++
++    #[test]
++    fn drain_discards_sent_notifications() -> Result<(), NotificationError> {
++        let mut channel = NotificationChannel::new_event();
++        let tx = channel.tx()?;
++        let rx = channel.rx()?;
++        for _ in 0..3 {
++            tx.notify()?;
++        }
++        rx.drain();
++        assert_eq!(rx.wait_for_notification(), Err(RecvTimeoutError::Timeout));
++        Ok(())
++    }
++}
+--- a/src/queueproc.rs
++++ b/src/queueproc.rs
+@@ -200,9 +200,11 @@
+ 
+             // If we may spawn another adapter, pick an event from the queue
+             // and run the adapters.
++            let mut picked = false;
+             if handles.len() < self.concurrent_adapters
+                 && let Some(qe) = self.pick_event(&queue)
+             {
++                picked = true;
+                 // Remove picked event from queue so we don't re-process it. If we don't
+                 // do this, and we crash when processing the event, we'll re-process it
+                 // again and again. It seems better to discard an event, and skip running
+@@ -231,9 +233,11 @@
+ 
+             // Wait for any threads processing events that have finished. Remove
+             // them from the list of currently running threads.
++            let mut reaped = false;
+             let mut h2 = vec![];
+             for (repoid, h) in handles {
+                 if h.is_finished() {
++                    reaped = true;
+                     logger::queueproc_finished_run(&repoid);
+                     if let Some(repoid) = repoid {
+                         self.current.remove(repoid);
+@@ -247,26 +251,28 @@
+             }
+             handles = h2;
+ 
+-            // If we didn't empty the event queue, but we're still
+-            // expecting new events, wait for a new event. This prevents
+-            // a busy loop.
+-            if expecting_new_events && queue.is_empty() {
+-                match self.events_rx.wait_for_notification() {
+-                    Ok(_) => {}
++            if handles.is_empty() && !expecting_new_events && queue.is_empty() {
++                break;
++            }
++
++            let turn = Turn {
++                expecting_new_events,
++                queue_is_empty: queue.is_empty(),
++                picked,
++                reaped,
++                at_capacity: handles.len() >= self.concurrent_adapters,
++            };
++            match turn.pause() {
++                Pause::Continue => {}
++                Pause::WaitForEvent => match self.events_rx.wait_for_notification() {
++                    Ok(_) => self.events_rx.drain(),
+                     Err(RecvTimeoutError::Timeout) => {}
+                     Err(RecvTimeoutError::Disconnected) => {
+                         logger::queueproc_channel_disconnect();
+                         expecting_new_events = false;
+                     }
+-                }
+-            } else if handles.len() >= self.concurrent_adapters {
+-                // Avoid a busy loop when as many adapters are running
+-                // as we're allowed to run at once.
+-                sleep(SLEEP_WHEN_BUSY);
+-            }
+-
+-            if handles.is_empty() && !expecting_new_events && queue.is_empty() {
+-                break;
++                },
++                Pause::Sleep => sleep(SLEEP_WHEN_BUSY),
+             }
+         }
+ 
+@@ -464,6 +470,45 @@
+     }
+ }
+ 
++/// What a turn of the queue loop did, as far as the pause after it goes.
++struct Turn {
++    expecting_new_events: bool,
++    queue_is_empty: bool,
++    picked: bool,
++    reaped: bool,
++    at_capacity: bool,
++}
++
++/// How the queue loop pauses before its next turn.
++#[derive(Debug, Eq, PartialEq)]
++enum Pause {
++    /// Start the next turn at once.
++    Continue,
++    /// Wait for a new event, at most the channel's timeout.
++    WaitForEvent,
++    /// Sleep for `SLEEP_WHEN_BUSY`.
++    Sleep,
++}
++
++impl Turn {
++    /// The pause after this turn. The loop goes on at once only after a
++    /// turn that lets the next one pick an event: it picked one, or a run
++    /// ended while events are queued, which frees an adapter and the run's
++    /// repository. Each run ends once, so this cannot spin. Otherwise the
++    /// loop waits for a new event while it expects them, and sleeps after
++    /// shutdown was requested or while as many adapters run as allowed.
++    fn pause(&self) -> Pause {
++        let progressed = self.picked || (self.reaped && !self.queue_is_empty);
++        if self.expecting_new_events && (self.queue_is_empty || !progressed) {
++            Pause::WaitForEvent
++        } else if !progressed || self.at_capacity {
++            Pause::Sleep
++        } else {
++            Pause::Continue
++        }
++    }
++}
++
+ #[derive(Default, Clone)]
+ struct CurrentlyPicked {
+     set: Arc<Mutex<HashSet<RepoId>>>,
+@@ -613,3 +658,86 @@
+         Self::Profile(Box::new(err))
+     }
+ }
++
++#[cfg(test)]
++mod test {
++    use super::*;
++
++    /// A turn that picked nothing, with events queued and expected.
++    fn blocked() -> Turn {
++        Turn {
++            expecting_new_events: true,
++            queue_is_empty: false,
++            picked: false,
++            reaped: false,
++            at_capacity: false,
++        }
++    }
++
++    #[test]
++    fn picked_event_goes_on_at_once() {
++        let turn = Turn {
++            picked: true,
++            ..blocked()
++        };
++        assert_eq!(turn.pause(), Pause::Continue);
++    }
++
++    #[test]
++    fn blocked_queue_waits_for_events() {
++        assert_eq!(blocked().pause(), Pause::WaitForEvent);
++    }
++
++    #[test]
++    fn ended_run_with_queued_events_goes_on_at_once() {
++        let turn = Turn {
++            reaped: true,
++            ..blocked()
++        };
++        assert_eq!(turn.pause(), Pause::Continue);
++        let after_shutdown = Turn {
++            expecting_new_events: false,
++            reaped: true,
++            ..blocked()
++        };
++        assert_eq!(after_shutdown.pause(), Pause::Continue);
++    }
++
++    #[test]
++    fn empty_queue_waits_for_events() {
++        for (picked, reaped) in [(false, false), (true, false), (false, true)] {
++            let turn = Turn {
++                queue_is_empty: true,
++                picked,
++                reaped,
++                ..blocked()
++            };
++            assert_eq!(turn.pause(), Pause::WaitForEvent);
++        }
++    }
++
++    #[test]
++    fn blocked_after_shutdown_sleeps() {
++        let queued = Turn {
++            expecting_new_events: false,
++            ..blocked()
++        };
++        assert_eq!(queued.pause(), Pause::Sleep);
++        let running = Turn {
++            expecting_new_events: false,
++            queue_is_empty: true,
++            ..blocked()
++        };
++        assert_eq!(running.pause(), Pause::Sleep);
++    }
++
++    #[test]
++    fn as_many_adapters_as_allowed_sleep() {
++        let turn = Turn {
++            picked: true,
++            at_capacity: true,
++            ..blocked()
++        };
++        assert_eq!(turn.pause(), Pause::Sleep);
++    }
++}

@@ -1,12 +1,52 @@
 {
   "nodes": {
+    "ghostd": {
+      "inputs": {
+        "nixpkgs": [
+          "nixos-ghostrack",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797114704,
+        "narHash": "sha256-lk2IWN0e+cp3PiLY0pil3/ETMRpB9u5kgODIEVIfP1s=",
+        "owner": "GhostRack-io",
+        "repo": "ghostd",
+        "rev": "3d4ef1058bea0f373fefed7125e9027c03ea713e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "GhostRack-io",
+        "repo": "ghostd",
+        "type": "github"
+      }
+    },
+    "nixos-ghostrack": {
+      "inputs": {
+        "ghostd": "ghostd",
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1798301087,
+        "narHash": "sha256-9mEJeSqYqe45Psl34X+2Je6neh1j3Ama4u23/qbqVr4=",
+        "owner": "GhostRack-io",
+        "repo": "nixos-ghostrack",
+        "rev": "8b03c68e2594d8f98ef5ee5eac695e0f43ef80c2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "GhostRack-io",
+        "repo": "nixos-ghostrack",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1797330049,
-        "narHash": "sha256-SLcNXthx/POOy9VnQ0bF5uYRz3e6WL+MZzaslFSGesA=",
+        "lastModified": 1797992934,
+        "narHash": "sha256-87L3IbZXHiTMm++tTFFuX8MmiGxnsxYRj16TOZ4z6iw=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "1a164748c5d5451df848db85587cb879247d700a",
+        "rev": "a70507a5bf7d2cf17e49402ec3da4471a4d2867d",
         "type": "github"
       },
       "original": {
@@ -18,7 +58,11 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixos-ghostrack": "nixos-ghostrack",
+        "nixpkgs": [
+          "nixos-ghostrack",
+          "nixpkgs"
+        ]
       }
     }
   },

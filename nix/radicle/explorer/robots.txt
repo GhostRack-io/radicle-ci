@@ -1,0 +1,8 @@
+# Repository pages are welcome. Pages pinned to a commit are endless, and
+# each one is built by the node on demand.
+User-agent: *
+Disallow: /api/
+Disallow: /raw/
+Disallow: /nodes/*/tree/
+Disallow: /nodes/*/commits/
+Disallow: /nodes/*/history/

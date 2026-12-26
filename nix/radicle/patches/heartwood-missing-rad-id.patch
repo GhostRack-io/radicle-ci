@@ -1,0 +1,24 @@
+diff --git a/crates/radicle-fetch/src/stage.rs b/crates/radicle-fetch/src/stage.rs
+--- a/crates/radicle-fetch/src/stage.rs
++++ b/crates/radicle-fetch/src/stage.rs
+@@ -78,6 +78,8 @@
+             #[source]
+             err: Box<dyn std::error::Error + Send + Sync + 'static>,
+         },
++        #[error("canonical rad/id was not received from {remote}")]
++        MissingRadId { remote: PublicKey },
+     }
+ 
+     #[derive(Debug, Error)]
+@@ -239,8 +241,9 @@
+         // was received
+         let verified = repo
+             .identity_doc_at(
+-                *s.canonical_rad_id()
+-                    .expect("ensure we got canonical 'rad/id' ref"),
++                *s.canonical_rad_id().ok_or(error::Prepare::MissingRadId {
++                    remote: self.remote,
++                })?,
+             )
+             .map_err(|err| error::Prepare::Verification {
+                 remote: self.remote,

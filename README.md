@@ -2,7 +2,9 @@
 
 The Radicle CI node and the Radicle Artifact nodes of the GhostRack CI app:
 what the app and the nodes exchange, the CI node's source service and broker
-adapter, the artifact node, and NixOS modules that set the nodes up.
+adapter, the artifact node, and NixOS modules that set the nodes up. It also
+holds the NixOS configurations of GhostRack's own nodes and of its public
+Radicle seed.
 
 | Part | What it does |
 |---|---|
@@ -13,6 +15,8 @@ adapter, the artifact node, and NixOS modules that set the nodes up.
 | `adapter/` (`ghostrack-ci-adapter`) | The adapter the Radicle CI broker runs for each event. See its [README](adapter/README.md) |
 | `nix/ci-node.nix` | The NixOS module `nixosModules.ci-node` |
 | `nix/artifact-node.nix` | The NixOS module `nixosModules.artifact-node` |
+| `nix/radicle/` | The Radicle packages at pinned versions with our patches (`overlays.radicle`), and the NixOS module `nixosModules.radicle-seed` |
+| `nix/machines/` | The configurations of GhostRack's own machines |
 | `tools/radiroh-probe` | Fetches from an artifact node with upstream's iroh, for an interop test. Its own crate, outside the workspace |
 | `vendor/` | A libp2p crate with one version requirement lifted. See its [note](vendor/libp2p-swarm-0.48.0/GHOSTRACK.md) |
 
@@ -59,6 +63,30 @@ files put in place on it, never in the Nix store:
 
 The unit stays inactive until `node.toml` is there. It reads the secrets at
 each start.
+
+## GhostRack's machines
+
+Each is a GhostRack NixOS container with the guest module of
+[nixos-ghostrack](https://github.com/GhostRack-io/nixos-ghostrack), whose
+nixpkgs this flake follows. A deploy names the full hash of a commit:
+
+```sh
+ghost nixos deploy INSTANCE --flake-ref github:GhostRack-io/radicle-ci/REV#radicle-seed
+```
+
+| Configuration | What it is |
+|---|---|
+| `radicle-seed` | The public Radicle seed: `radicle-node`, `radicle-httpd` with the explorer behind nginx, and `radicle-search` with Meilisearch |
+| `radicle-ci` | The CI node, with the packages of `overlays.radicle`. The CI app writes the node's key, configs and registration |
+| `radicle-artifact` | An artifact node |
+
+The seed's secrets go in `/var/lib/radicle-secrets`: the node's private key as
+`radicle` and the Meilisearch master key as `meili-master`. A unit whose
+secret is missing stays inactive. `radicle-search` indexes from the running
+node's database, so it needs both keys. `radicle-httpd` serves without search
+while Meilisearch is down.
+
+## Packages
 
 The flake also provides the packages `ghostrack-artifact-node`,
 `ghostrack-ci-source-node` and `ghostrack-ci-adapter`.

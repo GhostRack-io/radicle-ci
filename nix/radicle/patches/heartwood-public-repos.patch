@@ -1,0 +1,315 @@
+Subject: [PATCH] protocol: Remember which repositories are public
+
+A subscribe is answered with every stored refs announcement the filter
+matches, and each one opened its repository and read the identity
+document to check that the peer may see it. That takes about 5 ms, most of
+it opening pack files. A seed with 16,000 repositories and 41,000
+announcements a day stopped for more than 200 s on every new peer: the
+other peers timed out, reconnected and subscribed again.
+
+A public repository is visible to everyone, so remember that answer. The
+entry holds the modification time of the file with the canonical identity
+reference (`refs/rad/id`, or `packed-refs`) and is only good while that is
+unchanged, whichever process changes it. An answer is kept only when that
+file was last written at least a second before the document was read.
+Private repositories are read each time, as before. The documents read
+when the node starts fill the map, so the first subscribe is fast too.
+
+Relaying an announcement asks the same question for every connected peer
+and uses the same answer.
+
+diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
+--- a/crates/radicle-node/src/tests.rs
++++ b/crates/radicle-node/src/tests.rs
+@@ -875,6 +875,109 @@
+     );
+ }
+ 
++/// A public repository's document is read again only once the file holding its
++/// identity reference has changed.
++#[test]
++fn refs_announcement_subscribe_public_remembered() {
++    /// Write the repository's identity reference to `file`, last modified `age` ago.
++    fn write_identity(path: &std::path::Path, file: &str, age: time::Duration) {
++        let file = path.join(file);
++        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
++        std::fs::File::create(file)
++            .unwrap()
++            .set_modified(time::SystemTime::now() - age)
++            .unwrap();
++    }
++
++    let tmp = tempfile::tempdir().unwrap();
++    let mut storage = MockStorage::empty();
++    storage.path = tmp.path().join("amy");
++    let mut amy = Peer::with_storage("amy", AMY, storage);
++    let cid = Peer::cid();
++    let bob = {
++        let signer = SigningKey::mock(BOB as usize);
++        let storage = fixtures::storage(tmp.path().join("bob"), &signer).unwrap();
++
++        Peer::with_storage("bob", BOB, storage)
++    };
++    let rid = bob.inventory().into_iter().next().unwrap();
++    let path = amy.storage().path_of(&rid);
++
++    let public = {
++        let mut repo = r#gen::<MockRepository>(1);
++        repo.doc.doc = repo
++            .doc
++            .doc
++            .with_edits(|doc| doc.visibility = Visibility::Public)
++            .unwrap();
++        repo
++    };
++    let private = {
++        let mut repo = public.clone();
++        repo.doc.doc = repo
++            .doc
++            .doc
++            .with_edits(|doc| doc.visibility = Visibility::Private { allow: [].into() })
++            .unwrap();
++        repo
++    };
++
++    amy.seed(&rid, policy::Scope::All).unwrap();
++    amy.connect_to(&bob);
++    amy.connect_to(&cid);
++    amy.receive(*bob.nid(), bob.refs_announcement(rid));
++
++    // Whether a subscribing Cid is sent Bob's announcement.
++    let sent = |amy: &mut Peer<MockStorage>| {
++        amy.messages(*cid.nid()).for_each(drop);
++        amy.receive(*cid.nid(), Message::Subscribe(Subscribe::all()));
++        amy.messages(*cid.nid()).any(|m| {
++            matches!(
++                m,
++                Message::Announcement(Announcement {
++                    message: AnnouncementMessage::Refs(RefsAnnouncement { rid: id, .. }),
++                    ..
++                }) if id == rid
++            )
++        })
++    };
++    let hours = |n: u64| time::Duration::from_secs(n * 60 * 60);
++
++    assert!(!sent(&mut amy), "Amy does not have the repository");
++
++    // The reference is written too recently for the answer to be kept.
++    write_identity(&path, "refs/rad/id", time::Duration::ZERO);
++    amy.storage_mut().repos.insert(rid, public.clone());
++    assert!(sent(&mut amy));
++    amy.storage_mut().repos.insert(rid, private.clone());
++    assert!(!sent(&mut amy), "a recent change is not remembered");
++
++    // Both where the reference has its own file and where it is packed.
++    write_identity(&path, "packed-refs", hours(9));
++    for (file, age) in [("refs/rad/id", 8), ("packed-refs", 6)] {
++        write_identity(&path, file, hours(age));
++        amy.storage_mut().repos.insert(rid, public.clone());
++        assert!(sent(&mut amy));
++        amy.storage_mut().repos.insert(rid, private.clone());
++        assert!(sent(&mut amy), "{file}: the document is not read again");
++        write_identity(&path, file, hours(age - 1));
++        assert!(!sent(&mut amy), "{file}: the change is noticed");
++
++        let _ = std::fs::remove_file(path.join("refs/rad/id"));
++    }
++
++    // What the node reads when it starts is remembered too.
++    amy.storage_mut().repos.insert(rid, public);
++    amy.restart();
++    amy.storage_mut().repos.insert(rid, private);
++    assert!(sent(&mut amy), "the document read at startup is remembered");
++
++    // A repository that is gone is visible to nobody.
++    amy.storage_mut().repos.remove(&rid);
++    std::fs::remove_dir_all(&path).unwrap();
++    assert!(!sent(&mut amy));
++}
++
+ /// Even if Amy is not tracking Bob, Amy will fetch Bob's refs for a repo she doesn't have.
+ #[test]
+ fn refs_announcement_fetch_trusted_no_inventory() {
+diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src/service.rs
+--- a/crates/radicle-protocol/src/service.rs
++++ b/crates/radicle-protocol/src/service.rs
+@@ -9,6 +9,7 @@
+ pub mod limiter;
+ pub mod message;
+ pub mod session;
++mod visibility;
+ 
+ use std::collections::hash_map::Entry;
+ use std::collections::{BTreeSet, HashMap, HashSet};
+@@ -76,6 +77,7 @@
+ use self::limiter::RateLimiter;
+ use self::message::InventoryAnnouncement;
+ use self::policy::NamespacesError;
++use self::visibility::PublicRepos;
+ 
+ /// How often to run the "idle" task.
+ pub const IDLE_INTERVAL: LocalDuration = LocalDuration::from_secs(30);
+@@ -357,6 +359,8 @@
+     limiter: RateLimiter,
+     /// Current seeded repositories bloom filter.
+     filter: Filter,
++    /// Repositories known to be public.
++    public: PublicRepos,
+     /// Last time the service was idle.
+     last_idle: LocalTime,
+     /// Last time the gossip messages were relayed.
+@@ -440,10 +444,15 @@
+         let mut inventory = BTreeSet::new();
+         let mut private = BTreeSet::new();
+ 
++        let read_at = time::SystemTime::now();
+         for repo in self.storage.repositories()? {
+             let repo = self.upgrade_sigrefs(repo)?;
+             let rid = repo.rid;
+ 
++            if repo.doc.is_public() {
++                self.public.insert(&self.storage, rid, read_at);
++            }
++
+             // If we're not seeding this repo, just skip it.
+             if !self.policies.is_seeding(&rid)? {
+                 debug!(target: "service", "Local repository {rid} is not seeded");
+@@ -585,6 +594,7 @@
+             sessions,
+             fetcher,
+             filter: Filter::empty(),
++            public: PublicRepos::default(),
+             relayed_by: HashMap::default(),
+             last_idle: LocalTime::default(),
+             last_gossip: LocalTime::default(),
+@@ -1852,13 +1862,7 @@
+                             // it should be visible to the peer or not, so we default to `false`.
+                             if let AnnouncementMessage::Refs(RefsAnnouncement { rid, .. }) =
+                                 &ann.message
+-                                && !self
+-                                    .storage
+-                                    .get(*rid)
+-                                    .ok()
+-                                    .flatten()
+-                                    .map(|doc| doc.is_visible_to(&(*remote).into()))
+-                                    .unwrap_or(false)
++                                && !self.public.is_visible_to(&self.storage, *rid, remote)
+                             {
+                                 continue;
+                             }
+@@ -2354,12 +2358,7 @@
+                     // Only relay this message if the peer is allowed to know about the
+                     // repository. If we don't have the repository, return `false` because
+                     // we can't determine if it's private or public.
+-                    self.storage
+-                        .get(rid)
+-                        .ok()
+-                        .flatten()
+-                        .map(|doc| doc.is_visible_to(&(*id).into()))
+-                        .unwrap_or(false)
++                    self.public.is_visible_to(&self.storage, rid, id)
+                 } else {
+                     // Announcement doesn't concern a specific repository, let it through.
+                     true
+diff -ruN a/crates/radicle-protocol/src/service/visibility.rs b/crates/radicle-protocol/src/service/visibility.rs
+--- /dev/null
++++ b/crates/radicle-protocol/src/service/visibility.rs
+@@ -0,0 +1,97 @@
++//! Remembers which repositories are public.
++//!
++//! Whether a refs announcement may be sent to a peer depends on the
++//! repository's identity document. Reading it opens the repository, which
++//! takes milliseconds, and a subscribe asks for every announcement in the
++//! peer's backlog. A public repository is visible to everyone, so that answer
++//! is kept until the repository's identity may have changed.
++use std::collections::HashMap;
++use std::path::Path;
++use std::time::{Duration, SystemTime};
++use std::{fs, io};
++
++use radicle::identity::RepoId;
++use radicle::node::NodeId;
++use radicle::storage::ReadStorage;
++use radicle::storage::git::CANONICAL_IDENTITY;
++
++/// How old a [`Stamp`] must be to be trusted. A file written twice within the
++/// resolution of its modification time shows only one change.
++const SETTLED: Duration = Duration::from_secs(1);
++
++/// When the file holding a repository's canonical identity reference was last
++/// written. It changes with the identity document, whoever changes it: this
++/// node's fetches or another process.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Stamp {
++    /// The reference has its own file.
++    Loose(SystemTime),
++    /// The reference is among the packed ones, if there is one.
++    Packed(SystemTime),
++}
++
++impl Stamp {
++    /// The stamp of the repository at `path`, if it has one.
++    fn of(path: &Path) -> Option<Self> {
++        let modified = |file: &str| fs::metadata(path.join(file)).and_then(|m| m.modified());
++
++        match modified(CANONICAL_IDENTITY.as_str()) {
++            Ok(time) => Some(Self::Loose(time)),
++            Err(e) if e.kind() == io::ErrorKind::NotFound => {
++                modified("packed-refs").ok().map(Self::Packed)
++            }
++            Err(_) => None,
++        }
++    }
++
++    /// Whether the file was last written well before `now`. If so, whatever was
++    /// read since `now` is what the stamp stands for, and any later write
++    /// changes the stamp.
++    fn is_settled(&self, now: SystemTime) -> bool {
++        let (Self::Loose(time) | Self::Packed(time)) = self;
++
++        now.duration_since(*time).is_ok_and(|age| age >= SETTLED)
++    }
++}
++
++/// The repositories in storage known to be public. Private ones are not
++/// remembered: their document is read each time.
++#[derive(Debug, Default)]
++pub(super) struct PublicRepos {
++    repos: HashMap<RepoId, Stamp>,
++}
++
++impl PublicRepos {
++    /// Remember that `rid` is public, by a document read at or after `read_at`.
++    pub(super) fn insert<S: ReadStorage>(&mut self, storage: &S, rid: RepoId, read_at: SystemTime) {
++        if let Some(stamp) = Stamp::of(&storage.path_of(&rid))
++            && stamp.is_settled(read_at)
++        {
++            self.repos.insert(rid, stamp);
++        }
++    }
++
++    /// Whether `rid` is visible to `nid`. If we do not have the repository, we
++    /// can not know whether it should be visible, so the answer is `false`.
++    pub(super) fn is_visible_to<S: ReadStorage>(
++        &mut self,
++        storage: &S,
++        rid: RepoId,
++        nid: &NodeId,
++    ) -> bool {
++        if let Some(known) = self.repos.get(&rid) {
++            if Stamp::of(&storage.path_of(&rid)) == Some(*known) {
++                return true;
++            }
++            self.repos.remove(&rid);
++        }
++        let read_at = SystemTime::now();
++        let Ok(Some(doc)) = storage.get(rid) else {
++            return false;
++        };
++        if doc.is_public() {
++            self.insert(storage, rid, read_at);
++        }
++        doc.is_visible_to(&(*nid).into())
++    }
++}

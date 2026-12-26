@@ -1,0 +1,165 @@
+Subject: [PATCH] node: Keep the action queue, write buffers and relay map bounded
+
+A seed with hundreds of peers held several GB after peers subscribed. A
+subscribe is answered with every stored announcement the filter matches,
+written to the peer at once, and none of the containers involved give
+memory back:
+
+- `Wire::next` turns all of the service's pending I/O into reactor
+  actions at once, so the action queue can reach millions of entries.
+  `VecDeque` keeps its largest capacity, and `Action::RegisterTransport`
+  held a whole transport inline, so every slot took a transport's size
+  (2336 bytes here), even for `Send` and `SetTimer`. Box the transport,
+  and shrink the queue once it is at most a quarter full.
+- A transport's write buffer grows to whatever was queued for its peer
+  and kept that capacity for the life of the connection. Shrink it to
+  64 KiB once it has been sent.
+- `Service::relayed_by` gained an entry for every announcement relayed and
+  never lost one. Take an announcement's relayers out when it is relayed,
+  the only place they are read, and clear the map if it still reaches
+  65536 entries (a node that stores announcements without relaying them).
+
+diff -ruN a/crates/radicle-node/src/reactor/transport.rs b/crates/radicle-node/src/reactor/transport.rs
+--- a/crates/radicle-node/src/reactor/transport.rs
++++ b/crates/radicle-node/src/reactor/transport.rs
+@@ -52,6 +52,9 @@
+     Terminated,
+ }
+ 
++/// Capacity a peer's write buffer keeps once it has been sent.
++const WRITE_BUFFER_RETAINED: usize = 64 * 1024;
++
+ /// Transport is an adaptor around a specific [`Session`] (implementing
+ /// session management, including optional handshake, encoding, etc.) to be used
+ /// as a transport resource in a [`crate::reactor::Reactor`].
+@@ -263,6 +266,13 @@
+                 n += match self.session.write(slice) {
+                     Ok(n) => {
+                         self.write_buffer.drain(..n);
++                        // A peer's buffer grows to whatever was queued for it
++                        // (all stored gossip on a subscribe); give it back once sent.
++                        if self.write_buffer.is_empty()
++                            && self.write_buffer.capacity() > WRITE_BUFFER_RETAINED
++                        {
++                            self.write_buffer.shrink_to(WRITE_BUFFER_RETAINED);
++                        }
+                         n
+                     }
+                     Err(err) if err.kind() == Interrupted => 0,
+diff -ruN a/crates/radicle-node/src/reactor.rs b/crates/radicle-node/src/reactor.rs
+--- a/crates/radicle-node/src/reactor.rs
++++ b/crates/radicle-node/src/reactor.rs
+@@ -103,7 +103,10 @@
+     ///
+     /// Reactor can't instantiate the resource, like open a file or establish network connection.
+     /// Reactor only can register already active resource for polling in the event loop.
+-    RegisterTransport(Token, T),
++    ///
++    /// The transport is boxed: an action queue holds many small actions, and
++    /// every slot would otherwise take the size of a whole transport.
++    RegisterTransport(Token, Box<T>),
+ 
+     /// Unregister listener resource from the reactor poll and handover it to the [`ReactionHandler`] via
+     /// [`ReactionHandler::handover_listener`].
+@@ -499,7 +502,8 @@
+                 self.service
+                     .listener_registered(token, &self.listeners[&token]);
+             }
+-            Action::RegisterTransport(token, mut transport) => {
++            Action::RegisterTransport(token, transport) => {
++                let mut transport = *transport;
+                 log::debug!(target: "reactor", token=token.0; "Registering transport");
+ 
+                 self.poll
+diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
+--- a/crates/radicle-node/src/wire.rs
++++ b/crates/radicle-node/src/wire.rs
+@@ -556,7 +556,7 @@
+ 
+                 self.inbound.insert(token);
+                 self.actions
+-                    .push_back(reactor::Action::RegisterTransport(token, transport))
++                    .push_back(reactor::Action::RegisterTransport(token, Box::new(transport)))
+             }
+             Err(err) => {
+                 log::error!(target: "wire", "Error listening for inbound connections: {err}");
+@@ -985,8 +985,10 @@
+                                 target: "wire",
+                                 "Registering outbound transport for {node_id}.."
+                             );
+-                            self.actions
+-                                .push_back(reactor::Action::RegisterTransport(token, transport));
++                            self.actions.push_back(reactor::Action::RegisterTransport(
++                                token,
++                                Box::new(transport),
++                            ));
+                         }
+                         Err(err) => {
+                             logger::establish_connection(&addr, &err);
+@@ -1081,10 +1083,22 @@
+                 }
+             }
+         }
+-        self.actions.pop_front()
++        let action = self.actions.pop_front();
++        // A burst (a relay to every peer) can queue millions of actions, and a
++        // busy queue may never be empty: give the memory back once it is mostly
++        // drained.
++        let capacity = self.actions.capacity();
++        if capacity > ACTIONS_RETAINED && self.actions.len() <= capacity / 4 {
++            self.actions
++                .shrink_to((self.actions.len() * 2).max(ACTIONS_RETAINED));
++        }
++        action
+     }
+ }
+ 
++/// Capacity the action queue keeps once it has drained.
++const ACTIONS_RETAINED: usize = 1024;
++
+ /// Establish a new outgoing connection.
+ pub fn dial(
+     remote_addr: NetAddr<HostName>,
+diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src/service.rs
+--- a/crates/radicle-protocol/src/service.rs
++++ b/crates/radicle-protocol/src/service.rs
+@@ -95,6 +95,8 @@
+ pub const MAX_LATENCIES: usize = 16;
+ /// Maximum time difference between the local time, and an announcement timestamp.
+ pub const MAX_TIME_DELTA: LocalDuration = LocalDuration::from_mins(60);
++/// Most announcements whose relayers are remembered until they are relayed.
++const RELAYED_BY_LIMIT: usize = 65_536;
+ /// Maximum attempts to connect to a peer before we give up.
+ pub const MAX_CONNECTION_ATTEMPTS: usize = 3;
+ /// How far back from the present time should we request gossip messages when connecting to a peer,
+@@ -1490,6 +1492,11 @@
+                     (self.last_gossip + GOSSIP_INTERVAL) - self.clock
+                 );
+                 // Keep track of who relayed the message for later.
++                if self.relayed_by.len() >= RELAYED_BY_LIMIT {
++                    // Announcements stored but never relayed (a node that does
++                    // not relay) would otherwise stay here forever.
++                    self.relayed_by.clear();
++                }
+                 self.relayed_by.entry(id).or_default().push(*relayer);
+ 
+                 // Decide whether or not to relay this message, if it's fresh.
+@@ -2321,7 +2328,9 @@
+ 
+     fn relay(&mut self, id: gossip::AnnouncementId, ann: Announcement) {
+         let announcer = ann.node;
+-        let relayed_by = self.relayed_by.get(&id);
++        // Who relayed this announcement is only needed now; dropping it here
++        // keeps the map from growing with every announcement ever relayed.
++        let relayed_by = self.relayed_by.remove(&id);
+         let rid = if let AnnouncementMessage::Refs(RefsAnnouncement { rid, .. }) = ann.message {
+             Some(rid)
+         } else {
+@@ -2335,6 +2344,7 @@
+             .connected()
+             .filter(|(id, _)| {
+                 relayed_by
++                    .as_ref()
+                     .map(|relayers| !relayers.contains(id))
+                     .unwrap_or(true) // If there are no relayers we let it through.
+             })
