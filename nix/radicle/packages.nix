@@ -27,6 +27,9 @@ in
           # Limit how often one node's inventory is relayed, and our own sent:
           # limits.inventoryRelayInterval, off by default.
           ./patches/heartwood-inventory-relay-interval.patch
+          # Read at most 4 GB of signed refs history per fetch, and block a
+          # repository that cannot be cloned within that.
+          ./patches/heartwood-signed-refs-history-limit.patch
         ];
       });
 

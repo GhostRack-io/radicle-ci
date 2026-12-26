@@ -1,0 +1,408 @@
+Subject: [PATCH] fetch: Limit the signed refs history read, block what exceeds it
+
+Unless the newest commit of a remote's `rad/sigrefs` names its parent, all
+of that remote's history is read and verified, each commit with a full list
+of refs. A fetch does this for every remote between its two stages. A
+repository with 128 MB of such history, 25 GB unpacked, took 7 minutes. By
+then the other side had given up, the clone failed, and the next
+announcement started it again.
+
+- Read at most 4 GB per fetch, unpacked, counting commits, refs lists and
+  signatures. Delegates come first, and no remote is read twice, as
+  delegates were. When cloning, stop there with `HistoryTooLong`. When
+  pulling, leave out the remotes that did not fit.
+- Block a repository that cannot be cloned for that reason, unless it has
+  a policy of its own. A stored repository is never blocked. The result
+  counts too when the peer has left meanwhile.
+- Send the other side an `ls-refs` for `refs/rad/id` every 10 seconds
+  meanwhile, until one is not answered. It gives up after its fetch
+  timeout without a message, 30 seconds by default.
+
+The verification itself is unchanged: the limit sits in the object reader
+it is given.
+
+diff -ruN a/crates/radicle-fetch/src/handle.rs b/crates/radicle-fetch/src/handle.rs
+--- a/crates/radicle-fetch/src/handle.rs
++++ b/crates/radicle-fetch/src/handle.rs
+@@ -88,6 +88,11 @@
+         self.repo.as_ref()
+     }
+ 
++    /// The repository and the transport, for using both at once.
++    pub(crate) fn split(&mut self) -> (&Repository, &mut Transport<S>) {
++        (self.repo.as_ref(), &mut self.transport)
++    }
++
+     pub fn verified(&self, head: Oid) -> Result<Doc, DocError> {
+         Ok(self.repository().identity_doc_at(head)?.doc)
+     }
+diff -ruN a/crates/radicle-fetch/src/lib.rs b/crates/radicle-fetch/src/lib.rs
+--- a/crates/radicle-fetch/src/lib.rs
++++ b/crates/radicle-fetch/src/lib.rs
+@@ -18,6 +18,7 @@
+ pub use handle::Handle;
+ pub use policy::{Allowed, BlockList, Scope};
+ use radicle::storage::git::Repository;
++pub use state::error::Protocol;
+ pub use state::{Config, FetchLimit, FetchResult};
+ pub use transport::Transport;
+ 
+@@ -113,7 +114,7 @@
+         return Err(Error::ReplicateSelf);
+     }
+     let handshake = perform_handshake(handle)?;
+-    let state = FetchState::default();
++    let state = FetchState::cloning();
+     let result = state
+         .run(handle, &handshake, config, remote, None)
+         .map_err(Error::Protocol);
+diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.rs
+--- a/crates/radicle-fetch/src/state.rs
++++ b/crates/radicle-fetch/src/state.rs
+@@ -1,16 +1,21 @@
++use std::cell::{Cell, RefCell};
+ use std::collections::{BTreeMap, BTreeSet};
+-use std::time::Instant;
++use std::io;
++use std::path::Path;
++use std::time::{Duration, Instant};
+ 
+ use gix_protocol::Handshake;
+ use radicle::crypto::PublicKey;
+-use radicle::git::{Oid, fmt::Qualified};
+-use radicle::identity::{Did, Doc, DocError};
++use radicle::git::{Oid, fmt::Namespaced, fmt::Qualified};
++use radicle::identity::{Did, Doc, DocError, RepoId};
+ 
+ use radicle::storage;
+ use radicle::storage::git::Repository;
++use radicle::storage::refs::sigrefs::git::{object, reference};
+ use radicle::storage::refs::{FeatureLevel, RefsAt};
+ use radicle::storage::{
+-    Remote, RemoteId, RemoteRepository, Remotes, ValidateRepository, Validations, git::Validation,
++    HasRepoId, Remote, RemoteId, RemoteRepository, Remotes, ValidateRepository, Validations,
++    git::Validation,
+ };
+ 
+ use crate::git::packfile::Keepfile;
+@@ -28,6 +33,14 @@
+ /// The data size limit, 5Gb, while fetching the data refs,
+ /// i.e. `refs/heads`, `refs/tags`, `refs/cobs`, etc.
+ pub const DEFAULT_FETCH_DATA_REFS_LIMIT: u64 = 1024 * 1024 * 1024 * 5;
++/// How much signed refs history one fetch reads, in bytes, unpacked. Without
++/// [`FeatureLevel::Parent`], all of a remote's history is read and verified.
++const HISTORY_LIMIT: u64 = 4_000_000_000;
++/// Every read counts as at least this much, to bound their number too.
++const HISTORY_READ_MIN: u64 = 4096;
++/// How often to send the remote something while reading the history. It gives
++/// up when it receives nothing for its fetch timeout, 30s by default.
++const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+ 
+ pub mod error {
+     use radicle::git::Oid;
+@@ -62,6 +75,11 @@
+         },
+         #[error("canonical 'refs/rad/id' is missing")]
+         MissingRadId,
++        #[error(
++            "the history of the signed refs is longer than {} bytes",
++            super::HISTORY_LIMIT
++        )]
++        HistoryTooLong,
+         #[error(transparent)]
+         RefdbUpdate(#[from] repository::error::Update),
+         #[error(transparent)]
+@@ -166,9 +184,19 @@
+     /// within the state, so that when the state is dropped, it also attempts to
+     /// delete the files to release the locks on the packfiles.
+     keepfiles: Vec<Keepfile>,
++    /// The repository is not stored yet.
++    cloning: bool,
+ }
+ 
+ impl FetchState {
++    /// The state for fetching a repository that is not stored yet.
++    pub(super) fn cloning() -> Self {
++        Self {
++            cloning: true,
++            ..Self::default()
++        }
++    }
++
+     /// Remove all tips associated with this `remote` in the
+     /// `FetchState`.
+     pub fn prune(&mut self, remote: &PublicKey) {
+@@ -306,7 +334,7 @@
+         R: AsRef<Repository>,
+         S: transport::ConnectionStream,
+     {
+-        let remotes: Vec<_> = match refs_at {
++        let mut remotes: Vec<_> = match refs_at {
+             Some(refs_at) => {
+                 let sigrefs_at = stage::SigrefsAt {
+                     remote,
+@@ -358,10 +386,43 @@
+             }
+         };
+ 
+-        Ok(remotes
++        // Delegates first, so that others cannot use up what may be read, and
++        // each remote only once.
++        remotes.sort_by_key(|remote| (!delegates.contains(remote), *remote));
++        remotes.dedup();
++
++        let (repository, transport) = handle.split();
++        let mut answers = true;
++        let history = History::new(repository, || {
++            // Not again without an answer: each can take our own fetch timeout.
++            if answers {
++                let answer = transport.ls_refs([stage::RefPrefix::RadId], handshake);
++                log::debug!("Asked {remote} to wait: {:?}", answer.as_ref().err());
++                answers = answer.is_ok();
++            }
++        });
++        let signed_refs = remotes
+             .into_iter()
+-            .map(|remote| (remote, self.as_cached(handle).load(&remote)))
+-            .collect())
++            .map(|remote| {
++                let refs = match self.sigrefs.get(&remote) {
++                    None => SignedRefs::load(remote, &history),
++                    Some(tip) => SignedRefs::load_at(*tip, remote, &history),
++                };
++                (remote, refs)
++            })
++            .collect();
++
++        if history.exceeded.get() {
++            if self.cloning {
++                return Err(error::Protocol::HistoryTooLong);
++            }
++            log::warn!(
++                "Skipped remotes of {}: {}",
++                repository.id,
++                error::Protocol::HistoryTooLong
++            );
++        }
++        Ok(signed_refs)
+     }
+ 
+     /// The finalization of the protocol exchange is as follows:
+@@ -702,6 +763,84 @@
+     }
+ }
+ 
++/// The repository as the source of signed refs, with a limit on how much is
++/// read, and a function that is called every [`KEEP_ALIVE_INTERVAL`] meanwhile.
++struct History<'a, F> {
++    repository: &'a Repository,
++    remaining: Cell<u64>,
++    /// A read was refused because of the limit.
++    exceeded: Cell<bool>,
++    keep_alive: RefCell<F>,
++    kept_alive_at: Cell<Instant>,
++}
++
++impl<'a, F: FnMut()> History<'a, F> {
++    fn new(repository: &'a Repository, keep_alive: F) -> Self {
++        Self {
++            repository,
++            remaining: Cell::new(HISTORY_LIMIT),
++            exceeded: Cell::new(false),
++            keep_alive: RefCell::new(keep_alive),
++            kept_alive_at: Cell::new(Instant::now()),
++        }
++    }
++
++    /// To be called before every read.
++    fn check(&self) -> io::Result<()> {
++        if self.remaining.get() == 0 {
++            self.exceeded.set(true);
++            return Err(io::Error::other("read too much signed refs history"));
++        }
++        if self.kept_alive_at.get().elapsed() >= KEEP_ALIVE_INTERVAL {
++            (self.keep_alive.borrow_mut())();
++            self.kept_alive_at.set(Instant::now());
++        }
++        Ok(())
++    }
++
++    /// To be called after every read, with the bytes read.
++    fn count(&self, bytes: usize) {
++        let bytes = (bytes as u64).max(HISTORY_READ_MIN);
++        self.remaining
++            .set(self.remaining.get().saturating_sub(bytes));
++    }
++}
++
++impl<F> HasRepoId for History<'_, F> {
++    fn rid(&self) -> RepoId {
++        self.repository.id
++    }
++}
++
++impl<F: FnMut()> object::Reader for History<'_, F> {
++    fn read_commit(&self, oid: &Oid) -> Result<Option<Vec<u8>>, object::error::ReadCommit> {
++        self.check().map_err(object::error::ReadCommit::other)?;
++        let commit = object::Reader::read_commit(self.repository, oid)?;
++        self.count(commit.as_ref().map_or(0, Vec::len));
++        Ok(commit)
++    }
++
++    fn read_blob(
++        &self,
++        commit: &Oid,
++        path: &Path,
++    ) -> Result<Option<object::Blob>, object::error::ReadBlob> {
++        self.check().map_err(object::error::ReadBlob::other)?;
++        let blob = object::Reader::read_blob(self.repository, commit, path)?;
++        self.count(blob.as_ref().map_or(0, |blob| blob.bytes.len()));
++        Ok(blob)
++    }
++}
++
++impl<F> reference::Reader for History<'_, F> {
++    fn find_reference(
++        &self,
++        reference: &Namespaced,
++    ) -> Result<Option<Oid>, reference::error::FindReference> {
++        reference::Reader::find_reference(self.repository, reference)
++    }
++}
++
+ /// A cached version of [`Handle`] by using the underlying
+ /// [`FetchState`]'s data for performing lookups.
+ pub(crate) struct Cached<'a, R, S> {
+@@ -782,16 +921,6 @@
+         self.verified(oid).map(Some).map_err(error::Canonical::from)
+     }
+ 
+-    pub fn load(
+-        &self,
+-        remote: &PublicKey,
+-    ) -> Result<Option<SignedRefs>, radicle::storage::refs::sigrefs::read::error::Read> {
+-        match self.state.sigrefs.get(remote) {
+-            None => SignedRefs::load(*remote, self.handle.repository()),
+-            Some(tip) => SignedRefs::load_at(*tip, *remote, self.handle.repository()),
+-        }
+-    }
+-
+     #[allow(dead_code)]
+     pub(crate) fn inspect(&self) {
+         self.state.refs.inspect()
+diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
+--- a/crates/radicle-node/src/tests.rs
++++ b/crates/radicle-node/src/tests.rs
+@@ -1498,6 +1498,46 @@
+ }
+ 
+ #[test]
++fn long_history_blocks_repository() {
++    let storage = arbitrary::nonempty_storage(1);
++    let stored = *storage.repos.keys().next().unwrap();
++    let mut amy = Peer::with_storage("amy", AMY, storage);
++    let bob = Peer::bob();
++    let [other, seeded, long]: [RepoId; 3] = arbitrary::set::<RepoId>(3..=3)
++        .into_iter()
++        .collect::<Vec<_>>()
++        .try_into()
++        .unwrap();
++    let too_long = || {
++        Err(protocol::worker::FetchError::Fetch(
++            protocol::worker::fetch::error::Fetch::Run(radicle_fetch::Error::Protocol(
++                radicle_fetch::Protocol::HistoryTooLong,
++            )),
++        ))
++    };
++    // The policy set for a repository, without the default.
++    let policy = |amy: &Peer<_>, rid: &RepoId| {
++        (**amy.policies())
++            .seed_policy(rid)
++            .unwrap()
++            .map(|entry| entry.policy.is_allow())
++    };
++
++    // Without a policy of its own, only being stored protects it.
++    amy.unseed(&stored).unwrap();
++    amy.seed(&seeded, policy::Scope::All).unwrap();
++    amy.fetched(other, *bob.nid(), Err(io::Error::other("test").into()));
++    amy.fetched(stored, *bob.nid(), too_long());
++    amy.fetched(seeded, *bob.nid(), too_long());
++    amy.fetched(long, *bob.nid(), too_long());
++
++    assert_eq!(policy(&amy, &other), None, "Another error does not block");
++    assert_eq!(policy(&amy, &stored), None, "It is stored");
++    assert_eq!(policy(&amy, &seeded), Some(true), "It is seeded by name");
++    assert_eq!(policy(&amy, &long), Some(false));
++}
++
++#[test]
+ fn inventory_announce_interval() {
+     let mut amy = amy_with_inventory_relay_interval();
+     let bob = Peer::bob();
+diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
+--- a/crates/radicle-node/src/wire.rs
++++ b/crates/radicle-node/src/wire.rs
+@@ -395,7 +395,10 @@
+     fn worker_result(&mut self, task: TaskResult) {
+         let nid = task.remote;
+         let Some((fd, peer)) = self.peers.lookup_mut(&nid) else {
+-            log::debug!(target: "wire", "Peer {nid} not found; ignoring fetch result");
++            log::debug!(target: "wire", "Peer {nid} not found; reporting our fetch result only");
++            if let FetchResult::Initiator { rid, result } = task.result {
++                self.service.fetched(rid, nid, result);
++            }
+             return;
+         };
+ 
+diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src/service.rs
+--- a/crates/radicle-protocol/src/service.rs
++++ b/crates/radicle-protocol/src/service.rs
+@@ -67,7 +67,7 @@
+ use crate::service::filter::Filter;
+ pub use crate::service::message::{Message, ZeroBytes};
+ pub use crate::service::session::{QueuedFetch, Session};
+-use crate::worker::FetchError;
++use crate::worker::{FetchError, fetch};
+ use radicle::node::events::{Event, Events};
+ use radicle::node::{Config, NodeId};
+ 
+@@ -1086,6 +1086,13 @@
+         from: NodeId,
+         result: Result<crate::worker::fetch::FetchResult, crate::worker::FetchError>,
+     ) {
++        if let Err(FetchError::Fetch(fetch::error::Fetch::Run(radicle_fetch::Error::Protocol(
++            radicle_fetch::Protocol::HistoryTooLong,
++        )))) = &result
++        {
++            // Before the next fetch is dequeued: it can be for the same repository.
++            self.block_long_history(&rid);
++        }
+         let cmd = fetcher::state::command::Fetched { from, rid };
+         let fetcher::service::FetchCompleted { event, subscribers } = self.fetcher.fetched(cmd);
+ 
+@@ -1180,6 +1187,24 @@
+         }
+     }
+ 
++    /// Block a repository that cannot be cloned because its signed refs have
++    /// too long a history, instead of trying again with every announcement.
++    /// Leaves repositories alone that are stored or have a policy of their own.
++    fn block_long_history(&mut self, rid: &RepoId) {
++        if !matches!(self.storage.contains(rid), Ok(false))
++            || !matches!((*self.policies).seed_policy(rid), Ok(None))
++        {
++            return;
++        }
++        match self.policies.set_seed_policy(rid, policy::Policy::Block) {
++            Ok(_) => warn!(
++                target: "service",
++                "Blocked {rid}, the history of its signed refs is too long. `rad unseed {rid}` lifts this"
++            ),
++            Err(e) => warn!(target: "service", "Failed to block {rid}: {e}"),
++        }
++    }
++
+     /// Attempt to dequeue fetches from all peers.
+     /// At most one fetch is dequeued per peer. If the fetch cannot be processed,
+     /// it is put back on the queue for that peer.
