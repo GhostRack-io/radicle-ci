@@ -64,6 +64,9 @@ pub const PROVIDES_AT_ONCE: usize = 2;
 /// How often every root is provided again (kad's provider publication
 /// interval; records live 48 hours).
 const REPUBLISH: Duration = Duration::from_hours(12);
+/// How often the DHT's table is refreshed, as Kubo does: each time is a
+/// burst of dials.
+const REFRESH: Duration = Duration::from_mins(10);
 /// How long a failed provide waits before it is tried again.
 const PROVIDE_RETRY: Duration = Duration::from_mins(10);
 /// How long a connection without streams, or a quiet outbound Bitswap
@@ -518,6 +521,7 @@ fn swarm(settings: &Settings, pace: &Arc<Pace>) -> Result<Swarm<Behaviour>> {
         .with_behaviour(|key| {
             let mut config = kad::Config::new(KAD);
             config.set_provider_publication_interval(None);
+            config.set_periodic_bootstrap_interval(Some(REFRESH));
             let mut kad =
                 kad::Behaviour::with_config(peer_id, Store::new(peer_id, announce.clone()), config);
             kad.set_mode(Some(settings.dht));
@@ -1019,7 +1023,7 @@ mod tests {
             () = async { loop { swarm.select_next_some().await; } } => unreachable!(),
         };
         assert_eq!(held, 5);
-        assert!(took >= Duration::from_millis(240), "{took:?}");
+        assert!(took >= Duration::from_millis(120), "{took:?}");
         assert!(alone);
         assert_eq!(pace.take(), (5, 0));
     }

@@ -3,12 +3,12 @@
 //! A DHT lookup dials every peer it hears of, and many of them are gone. A
 //! machine's network often limits the connections it opens in a second and
 //! those it has open, where a TCP dial without an answer counts for two
-//! minutes: a burst there takes the places of the machine's other traffic,
-//! its DNS queries first. So [`Paced`] starts the dials one after another,
-//! has a bounded number of unanswered ones, and spends none on an address
-//! that cannot answer: one that is not public, or an IPv6 one the machine
-//! has no route to. [`Plain`] keeps names from being looked up for
-//! transports the host does not have.
+//! minutes and a QUIC one for half a minute: a burst there takes the places
+//! of the machine's other traffic, its DNS queries first. So [`Paced`] starts
+//! the dials one after another, has a bounded number of unanswered ones, and
+//! spends none on an address that cannot answer: one that is not public, or
+//! an IPv6 one the machine has no route to. [`Plain`] keeps names from being
+//! looked up for transports the host does not have.
 use std::io;
 use std::net::{Ipv6Addr, UdpSocket};
 use std::pin::Pin;
@@ -26,8 +26,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use super::p2p::{dialable, supported};
 
-/// The time between two dials: 16 a second.
-const EVERY: Duration = Duration::from_micros(62_500);
+/// The time between two dials: 32 a second, half of the new connections a
+/// small machine on the platform may open in one.
+const EVERY: Duration = Duration::from_micros(31_250);
 /// How long a dial waits for its turn: a lookup gives a peer up after 10 s,
 /// and the connection needs some of them.
 const TURN_WAIT: Duration = Duration::from_secs(5);
@@ -36,9 +37,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the addresses of a peer are tried, one after another; one whose
 /// turn did not come by then is not dialed.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long an unanswered dial keeps its place: Linux's connection tracking
-/// forgets a TCP one after this long.
+/// How long an unanswered TCP dial keeps its place: Linux's connection
+/// tracking forgets it after this long.
 const UNANSWERED: Duration = Duration::from_mins(2);
+/// The same for a QUIC dial.
+const UNANSWERED_QUIC: Duration = Duration::from_secs(30);
 
 /// The turns of the dials, in the order they were asked for.
 pub struct Pace {
@@ -53,9 +56,9 @@ pub struct Pace {
     late: AtomicU64,
 }
 
-/// A started dial's place: free again once it is answered, else after
-/// [`UNANSWERED`], also when the dial is dropped.
-struct Place(Option<OwnedSemaphorePermit>);
+/// A started dial's place: free again once it is answered, else after the
+/// time in it, also when the dial is dropped.
+struct Place(Option<OwnedSemaphorePermit>, Duration);
 
 impl Place {
     fn answered(mut self) {
@@ -68,8 +71,9 @@ impl Drop for Place {
         if let Some(permit) = self.0.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
+            let unanswered = self.1;
             runtime.spawn(async move {
-                sleep(UNANSWERED).await;
+                sleep(unanswered).await;
                 drop(permit);
             });
         }
@@ -87,11 +91,12 @@ impl Pace {
         }
     }
 
-    /// Wait for a turn and a place.
+    /// Wait for a turn and a place, which an unanswered dial keeps for
+    /// `unanswered`.
     ///
     /// # Errors
     /// None came by `deadline`.
-    async fn turn(&self, deadline: Instant) -> io::Result<Place> {
+    async fn turn(&self, deadline: Instant, unanswered: Duration) -> io::Result<Place> {
         let turn = async {
             let mut next = self.next.lock().await;
             let place = Arc::clone(&self.places).acquire_owned().await;
@@ -103,7 +108,7 @@ impl Pace {
             && let Ok(Ok(place)) = timeout_at(deadline, turn).await
         {
             self.started.fetch_add(1, Ordering::Relaxed);
-            return Ok(Place(Some(place)));
+            return Ok(Place(Some(place), unanswered));
         }
         self.late.fetch_add(1, Ordering::Relaxed);
         Err(io::Error::new(
@@ -192,6 +197,11 @@ where
             Some(Protocol::Ip6(ip)) => Some(ip),
             _ => None,
         };
+        let unanswered = if bare.iter().any(|part| matches!(part, Protocol::Udp(_))) {
+            UNANSWERED_QUIC
+        } else {
+            UNANSWERED
+        };
         // The inner dial makes its socket now and connects once it is
         // polled, after its turn.
         let dial = self.inner.dial(address, opts)?;
@@ -202,7 +212,8 @@ where
             if ipv6.is_some_and(|ip| !routed(ip)) {
                 return Err(io::ErrorKind::NetworkUnreachable.into());
             }
-            let held = pace.turn(end.min(Instant::now() + TURN_WAIT)).await?;
+            let deadline = end.min(Instant::now() + TURN_WAIT);
+            let held = pace.turn(deadline, unanswered).await?;
             let connection = timeout(CONNECT_TIMEOUT, dial)
                 .await
                 .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
@@ -305,7 +316,9 @@ mod tests {
             _: DialOpts,
         ) -> Result<Self::Dial, TransportError<io::Error>> {
             let started = Arc::clone(&self.started);
-            let hangs = address.iter().any(|part| part == Protocol::Tcp(1));
+            let hangs = address
+                .iter()
+                .any(|part| matches!(part, Protocol::Tcp(1) | Protocol::Udp(1)));
             Ok(Box::pin(async move {
                 started.lock().unwrap().push(Instant::now());
                 if hangs {
@@ -342,7 +355,7 @@ mod tests {
         let pace = Arc::new(Pace::new(1000));
         let mut paced = Paced::new(fake.clone(), Arc::clone(&pace), true);
         let begin = Instant::now();
-        let dials: Vec<_> = (0..200)
+        let dials: Vec<_> = (0..300)
             .map(|_| tokio::spawn(dial(&mut paced, "/ip4/8.8.8.8/tcp/4001").unwrap()))
             .collect();
         let mut ok = 0;
@@ -353,13 +366,13 @@ mod tests {
             }
         }
         // 5 s of turns, and nothing waits longer.
-        assert!((75..=81).contains(&ok), "{ok}");
+        assert!((155..=161).contains(&ok), "{ok}");
         assert!(begin.elapsed() < Duration::from_secs(6));
         let started = fake.started.lock().unwrap().clone();
         assert_eq!(started.len(), ok);
         assert!(started.windows(2).all(|pair| pair[1] - pair[0] >= EVERY));
         let ok = u64::try_from(ok).unwrap();
-        assert_eq!(pace.take(), (ok, 200 - ok));
+        assert_eq!(pace.take(), (ok, 300 - ok));
         assert_eq!(pace.take(), (0, 0));
     }
 
@@ -403,6 +416,18 @@ mod tests {
             .unwrap()
             .await
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_quic_dial_keeps_its_place_for_half_a_minute() {
+        let pace = Arc::new(Pace::new(1));
+        let mut paced = Paced::new(Fake::default(), Arc::clone(&pace), true);
+        let hangs = dial(&mut paced, "/ip4/8.8.8.8/udp/1/quic-v1").unwrap();
+        assert_eq!(hangs.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        sleep(Duration::from_secs(29)).await;
+        assert_eq!(pace.places.available_permits(), 0);
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(pace.places.available_permits(), 1);
     }
 
     #[tokio::test(start_paused = true)]

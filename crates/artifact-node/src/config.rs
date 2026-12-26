@@ -123,8 +123,8 @@ pub struct Ipfs {
     /// Blocks read and sent at once.
     #[serde(default = "default_max_sends")]
     pub max_sends: usize,
-    /// Dials without an answer, each counted for two minutes
-    /// ([`super::dial`]).
+    /// Dials without an answer, each counted for two minutes, over QUIC half
+    /// a minute ([`super::dial`]).
     #[serde(default = "default_max_unanswered")]
     pub max_unanswered: u32,
 }
