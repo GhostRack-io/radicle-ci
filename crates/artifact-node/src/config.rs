@@ -123,6 +123,10 @@ pub struct Ipfs {
     /// Blocks read and sent at once.
     #[serde(default = "default_max_sends")]
     pub max_sends: usize,
+    /// Dials without an answer, each counted for two minutes
+    /// ([`super::dial`]).
+    #[serde(default = "default_max_unanswered")]
+    pub max_unanswered: u32,
 }
 
 /// The Amino DHT's bootstrap peers, Kubo's fallback list (boxo
@@ -143,6 +147,10 @@ fn default_max_connections() -> u32 {
 
 fn default_max_sends() -> usize {
     16
+}
+
+fn default_max_unanswered() -> u32 {
+    320
 }
 
 impl Ipfs {
@@ -175,7 +183,8 @@ impl Ipfs {
     /// The bootstrap peers, each with its peer ID.
     ///
     /// # Errors
-    /// An entry that is no multiaddr ending in `/p2p/<peer ID>`.
+    /// An entry that is no multiaddr ending in `/p2p/<peer ID>`, or an IP
+    /// address the host does not dial.
     pub fn bootstrap(&self) -> Result<Vec<(PeerId, Multiaddr)>> {
         let texts: Vec<String> = self.bootstrap.clone().unwrap_or_else(|| {
             DEFAULT_BOOTSTRAP
@@ -192,10 +201,15 @@ impl Ipfs {
                     _ => None,
                 };
                 peer.zip(address)
-                    .filter(|(_, address)| !address.is_empty())
+                    .filter(|(_, address)| match address.iter().next() {
+                        Some(Protocol::Ip4(_) | Protocol::Ip6(_)) => {
+                            super::p2p::dialable(address, true)
+                        }
+                        first => first.is_some(),
+                    })
                     .with_context(|| {
                         format!(
-                            "[ipfs] bootstrap {text:?} must be a multiaddr ending in /p2p/<peer ID>"
+                            "[ipfs] bootstrap {text:?} must be a public multiaddr ending in /p2p/<peer ID>"
                         )
                     })
             })
@@ -213,6 +227,10 @@ impl Ipfs {
         ensure!(
             (1..=256).contains(&self.max_sends),
             "[ipfs] max_sends must be 1 to 256"
+        );
+        ensure!(
+            (16..=16384).contains(&self.max_unanswered),
+            "[ipfs] max_unanswered must be 16 to 16384"
         );
         Ok(())
     }
@@ -680,8 +698,13 @@ mod tests {
         let config = with_ipfs(|text| text).unwrap();
         let ipfs = config.ipfs.unwrap();
         assert_eq!(
-            (ipfs.port, ipfs.max_connections, ipfs.max_sends),
-            (4001, 256, 16)
+            (
+                ipfs.port,
+                ipfs.max_connections,
+                ipfs.max_sends,
+                ipfs.max_unanswered
+            ),
+            (4001, 256, 16, 320)
         );
         assert_eq!(ipfs.announce().unwrap().len(), 2);
         assert_eq!(ipfs.bootstrap().unwrap().len(), DEFAULT_BOOTSTRAP.len());
@@ -690,13 +713,16 @@ mod tests {
         let config = with_ipfs(|text| {
             text.replace(
                 "port = 4001",
-                "port = 4001\nkey_file = \"/k\"\nmax_connections = 64\nmax_sends = 2\n\
+                "port = 4001\nkey_file = \"/k\"\nmax_connections = 64\nmax_sends = 2\nmax_unanswered = 30\n\
                  bootstrap = [\"/ip4/198.51.100.4/tcp/4001/p2p/12D3KooWKnDdG3iXw9eTFijk3EWSunZcFi54Zka4wmtqtt6rPxc8\"]",
             )
         })
         .unwrap();
         let ipfs = config.ipfs.unwrap();
-        assert_eq!((ipfs.max_connections, ipfs.max_sends), (64, 2));
+        assert_eq!(
+            (ipfs.max_connections, ipfs.max_sends, ipfs.max_unanswered),
+            (64, 2, 30)
+        );
         assert_eq!(ipfs.bootstrap().unwrap().len(), 1);
         // An empty table has no port.
         let error = toml::from_str::<Config>(&text.replace("# [ipfs]", "[ipfs]")).unwrap_err();
@@ -766,7 +792,13 @@ mod tests {
             ("max_connections", "5000"),
             ("max_sends", "0"),
             ("max_sends", "300"),
+            ("max_unanswered", "8"),
+            ("max_unanswered", "20000"),
             ("bootstrap", "[\"/ip4/198.51.100.4/tcp/4001\"]"),
+            (
+                "bootstrap",
+                "[\"/ip4/10.0.0.4/tcp/4001/p2p/12D3KooWKnDdG3iXw9eTFijk3EWSunZcFi54Zka4wmtqtt6rPxc8\"]",
+            ),
         ] {
             let error = format!(
                 "{:#}",

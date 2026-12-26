@@ -6436,6 +6436,7 @@ fn ipfs_settings(
         bootstrap,
         max_connections: 64,
         max_sends,
+        max_unanswered: 1000,
         dht: super::p2p::DHT,
         idle: super::p2p::IDLE,
         public_only: false,

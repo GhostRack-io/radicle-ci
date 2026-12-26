@@ -10,8 +10,10 @@
 //! others' routing tables. The `announce` addresses are the swarm's only
 //! external addresses. Identify hides the listen addresses, and the node's
 //! own provider records carry the `announce` ones, so peers learn no other.
-//! Connections are bounded in total, per peer and pending; an idle one
-//! closes after a minute. A peer that keeps opening streams, or one the
+//! Connections are bounded in total, per peer and pending, and the host opens
+//! a bounded number a second and has a bounded number unanswered
+//! ([`super::dial`]); an idle one closes after a
+//! minute. A peer that keeps opening streams, or one the
 //! node's own lookups keep using, stays connected longer, so near the cap the
 //! host closes the connections open for that long without a Bitswap answer,
 //! oldest first.
@@ -26,29 +28,39 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use libp2p::core::muxing::StreamMuxerBox;
+use libp2p::core::transport::{Boxed, timeout::TransportTimeout};
+use libp2p::core::upgrade::Version;
 use libp2p::futures::StreamExt as _;
 use libp2p::identity::Keypair;
 use libp2p::kad::store::{MemoryStore, MemoryStoreConfig, RecordStore};
 use libp2p::kad::{self, ProviderRecord, QueryId, QueryResult, Record, RecordKey};
 use libp2p::multiaddr::{Multiaddr, Protocol};
 use libp2p::swarm::{ConnectionId, DialError, ListenError, NetworkBehaviour, SwarmEvent};
-use libp2p::{PeerId, StreamProtocol, Swarm, connection_limits, identify, noise, ping, tcp, yamux};
+use libp2p::{
+    PeerId, StreamProtocol, Swarm, Transport as _, connection_limits, dns, identify, noise, ping,
+    quic, tcp, yamux,
+};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use super::Node;
 use super::bitswap;
+use super::dial::{DIAL_TIMEOUT, Pace, Paced, Plain};
 
 /// The Amino DHT's protocol.
 pub const KAD: StreamProtocol = StreamProtocol::new("/ipfs/kad/1.0.0");
 /// Provide queries running at once.
-pub const PROVIDES_AT_ONCE: usize = 8;
+///
+/// A lookup waits for 20 peers at most: with the table's own refresh, that
+/// is fewer dials than get a turn in time ([`super::dial`]).
+pub const PROVIDES_AT_ONCE: usize = 2;
 /// How often every root is provided again (kad's provider publication
 /// interval; records live 48 hours).
 const REPUBLISH: Duration = Duration::from_hours(12);
@@ -63,6 +75,8 @@ pub const DHT: kad::Mode = kad::Mode::Client;
 const HOURLY: Duration = Duration::from_hours(1);
 /// How often idle connections are looked for at most, near the cap.
 const TRIM_EVERY: Duration = Duration::from_secs(1);
+/// How long a peer's connection to the node may take to set up.
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the listeners may take to bind.
 const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Addresses taken from a peer's identify, at most.
@@ -78,6 +92,8 @@ pub struct Settings {
     pub bootstrap: Vec<(PeerId, Multiaddr)>,
     pub max_connections: u32,
     pub max_sends: usize,
+    /// Dials without an answer, at most ([`Pace`]).
+    pub max_unanswered: u32,
     /// [`DHT`] (one test runs a server, whose peers hold their DHT streams
     /// open).
     pub dht: kad::Mode,
@@ -113,13 +129,18 @@ pub fn wildcards(port: u16) -> Vec<Multiaddr> {
 }
 
 fn public_v4(ip: Ipv4Addr) -> bool {
-    let shared = ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64;
+    let [first, second, ..] = ip.octets();
+    let shared = first == 100 && (second & 0xc0) == 64;
+    let benchmarking = first == 198 && (second & 0xfe) == 18;
     !(ip.is_private()
         || ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_link_local()
         || ip.is_broadcast()
         || ip.is_multicast()
+        || first == 0
+        || first >= 240
+        || benchmarking
         || shared)
 }
 
@@ -144,7 +165,14 @@ pub fn dialable(address: &Multiaddr, public_only: bool) -> bool {
         Some(Protocol::Ip6(ip)) => !ip.is_unspecified() && (!public_only || public_v6(ip)),
         _ => false,
     };
-    ip && match (parts.next(), parts.next(), parts.next()) {
+    ip && supported(address)
+}
+
+/// Whether `address` is a host's TCP port or a UDP one with QUIC, the host's
+/// transports, and nothing more.
+pub fn supported(address: &Multiaddr) -> bool {
+    let mut parts = address.iter().skip(1);
+    match (parts.next(), parts.next(), parts.next()) {
         (Some(Protocol::Tcp(port)), None, None)
         | (Some(Protocol::Udp(port)), Some(Protocol::QuicV1), None) => port != 0,
         _ => false,
@@ -457,33 +485,36 @@ impl Providing {
     }
 }
 
-/// Start the host: bind its listeners (a TCP or QUIC IPv4 listener that
-/// does not bind fails the start; an IPv6 one is a warning), dial the
-/// bootstrap peers, serve Bitswap, and provide the roots until `stopped`.
-/// The node's heartbeat carries the peer ID from here on.
-///
-/// # Errors
-/// The swarm cannot be built, or an IPv4 listener does not bind.
-pub async fn start(
-    node: Arc<Node>,
-    settings: Settings,
-    mut stopped: watch::Receiver<bool>,
-) -> Result<Host> {
+/// TCP with noise and yamux, and QUIC, whose dials take turns; names are
+/// resolved before, so each address behind one is a dial.
+fn transport(
+    keypair: &Keypair,
+    pace: &Arc<Pace>,
+    public_only: bool,
+) -> Result<Boxed<(PeerId, StreamMuxerBox)>> {
+    let tcp = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
+        .upgrade(Version::V1Lazy)
+        .authenticate(noise::Config::new(keypair).context("the IPFS host's noise key")?)
+        .multiplex(yamux::Config::default())
+        .map(|(peer, connection), _| (peer, StreamMuxerBox::new(connection)));
+    let quic = quic::tokio::Transport::new(quic::Config::new(keypair))
+        .map(|(peer, connection), _| (peer, StreamMuxerBox::new(connection)));
+    let both = tcp.or_transport(quic).map(|either, _| either.into_inner());
+    let named =
+        dns::tokio::Transport::system(Paced::new(both.boxed(), Arc::clone(pace), public_only))
+            .context("the IPFS host's DNS resolver")?;
+    Ok(TransportTimeout::with_ingoing_timeout(Plain(named), ACCEPT_TIMEOUT).boxed())
+}
+
+/// The swarm, not listening yet.
+fn swarm(settings: &Settings, pace: &Arc<Pace>) -> Result<Swarm<Behaviour>> {
     let peer_id = settings.keypair.public().to_peer_id();
     let announce = settings.announce.clone();
-    let max_connections = settings.max_connections;
-    let idle = settings.idle;
-    let mut swarm = libp2p::SwarmBuilder::with_existing_identity(settings.keypair)
+    let transport = transport(&settings.keypair, pace, settings.public_only)?;
+    let swarm = libp2p::SwarmBuilder::with_existing_identity(settings.keypair.clone())
         .with_tokio()
-        .with_tcp(
-            tcp::Config::default().nodelay(true),
-            noise::Config::new,
-            yamux::Config::default,
-        )
-        .context("the IPFS host's TCP transport")?
-        .with_quic()
-        .with_dns()
-        .context("the IPFS host's DNS resolver")?
+        .with_other_transport(|_| transport)
+        .context("the IPFS host's transport")?
         .with_behaviour(|key| {
             let mut config = kad::Config::new(KAD);
             config.set_provider_publication_interval(None);
@@ -493,7 +524,7 @@ pub async fn start(
             Behaviour {
                 limits: connection_limits::Behaviour::new(
                     connection_limits::ConnectionLimits::default()
-                        .with_max_established(Some(max_connections))
+                        .with_max_established(Some(settings.max_connections))
                         .with_max_established_per_peer(Some(2))
                         .with_max_pending_incoming(Some(64)),
                 ),
@@ -511,8 +542,33 @@ pub async fn start(
             }
         })
         .context("the IPFS host's behaviour")?
-        .with_swarm_config(|config| config.with_idle_connection_timeout(idle))
+        .with_swarm_config(|config| {
+            config
+                .with_idle_connection_timeout(settings.idle)
+                // A peer's TCP and QUIC addresses are one machine's: the
+                // second is dialed when the first fails.
+                .with_dial_concurrency_factor(NonZeroU8::MIN)
+        })
+        .with_connection_timeout(DIAL_TIMEOUT)
         .build();
+    Ok(swarm)
+}
+
+/// Start the host: bind its listeners (a TCP or QUIC IPv4 listener that
+/// does not bind fails the start; an IPv6 one is a warning), dial the
+/// bootstrap peers, serve Bitswap, and provide the roots until `stopped`.
+/// The node's heartbeat carries the peer ID from here on.
+///
+/// # Errors
+/// The swarm cannot be built, or an IPv4 listener does not bind.
+pub async fn start(
+    node: Arc<Node>,
+    settings: Settings,
+    mut stopped: watch::Receiver<bool>,
+) -> Result<Host> {
+    let pace = Arc::new(Pace::new(settings.max_unanswered));
+    let mut swarm = swarm(&settings, &pace)?;
+    let peer_id = *swarm.local_peer_id();
     for address in &settings.announce {
         swarm.add_external_address(address.clone());
     }
@@ -521,7 +577,7 @@ pub async fn start(
         Arc::clone(&node),
         swarm.behaviour().stream.new_control(),
         settings.max_sends,
-        idle,
+        settings.idle,
     )?;
     for (peer, address) in &settings.bootstrap {
         swarm.behaviour_mut().kad.add_address(peer, address.clone());
@@ -539,9 +595,10 @@ pub async fn start(
             providing: Providing::default(),
             bootstrapped: false,
             public_only,
+            pace,
             connections: Connections {
-                max: max_connections as usize,
-                idle,
+                max: settings.max_connections as usize,
+                idle: settings.idle,
                 ..Connections::default()
             },
         };
@@ -613,6 +670,7 @@ struct Running {
     providing: Providing,
     bootstrapped: bool,
     public_only: bool,
+    pace: Arc<Pace>,
     connections: Connections,
 }
 
@@ -720,6 +778,7 @@ impl Running {
 
     fn log_hour(&mut self) {
         let (blocks, bytes, haves, dont_haves) = self.server.counters().take();
+        let (dials, dials_late) = self.pace.take();
         tracing::info!(
             peers = self.swarm.connected_peers().count(),
             blocks,
@@ -730,6 +789,8 @@ impl Running {
             provide_failures = self.providing.failures,
             idle_closed = std::mem::take(&mut self.connections.trimmed),
             refused = std::mem::take(&mut self.connections.refused),
+            dials,
+            dials_late,
             "IPFS host, the last hour"
         );
     }
@@ -876,7 +937,7 @@ mod tests {
         assert_eq!(providing.running.len(), PROVIDES_AT_ONCE);
         // A republish and a retry queue more of the round.
         providing.queue(key(&roots[0]), false);
-        // A root indexed now: it goes next, before the 12 left and the
+        // A root indexed now: it goes next, before the 18 left and the
         // queued republish.
         let new = root(b"new");
         roots.push(new.clone());
@@ -902,6 +963,65 @@ mod tests {
         assert_eq!(provided.len(), 21);
         assert!(providing.fresh.is_empty() && providing.pending.is_empty());
         assert!(providing.queued.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dials_take_turns_and_a_peer_s_addresses_go_one_by_one() {
+        let pace = Arc::new(Pace::new(1000));
+        let settings = Settings {
+            keypair: Keypair::generate_ed25519(),
+            listen: Vec::new(),
+            announce: Vec::new(),
+            bootstrap: Vec::new(),
+            max_connections: 64,
+            max_sends: 1,
+            max_unanswered: 1000,
+            dht: DHT,
+            idle: IDLE,
+            public_only: false,
+        };
+        let mut swarm = swarm(&settings, &pace).unwrap();
+        let mut listeners = Vec::new();
+        let mut addresses: Vec<Multiaddr> = Vec::new();
+        for _ in 0..6 {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            addresses.push(format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap());
+            listeners.push(listener);
+        }
+        // Listeners that say nothing: the dials to the first five start
+        // apart, and that to the last, a second address, does not start
+        // while the fifth's is open.
+        for (n, address) in addresses.iter().take(5).enumerate() {
+            let mut one = vec![address.clone()];
+            if n == 4 {
+                one.push(addresses[5].clone());
+            }
+            let dial = libp2p::swarm::dial_opts::DialOpts::peer_id(PeerId::random())
+                .addresses(one)
+                .build();
+            swarm.dial(dial).unwrap();
+        }
+        let begin = std::time::Instant::now();
+        let accepted = async {
+            let mut held = Vec::new();
+            for listener in &listeners[..5] {
+                held.push(listener.accept().await.unwrap());
+            }
+            let took = begin.elapsed();
+            let second = tokio::time::timeout(Duration::from_secs(1), listeners[5].accept()).await;
+            (took, second.is_err(), held.len())
+        };
+        let (took, alone, held) = tokio::select! {
+            done = accepted => done,
+            () = async { loop { swarm.select_next_some().await; } } => unreachable!(),
+        };
+        assert_eq!(held, 5);
+        assert!(took >= Duration::from_millis(240), "{took:?}");
+        assert!(alone);
+        assert_eq!(pace.take(), (5, 0));
     }
 
     fn record(key: RecordKey, addresses: usize, expires: std::time::Instant) -> ProviderRecord {

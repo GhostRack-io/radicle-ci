@@ -19,6 +19,7 @@ pub mod backing;
 pub mod bitswap;
 pub mod client;
 pub mod config;
+pub mod dial;
 pub mod fill;
 pub mod ipfs;
 pub mod local;
@@ -739,6 +740,7 @@ pub async fn run(config: Config) -> Result<()> {
                 bootstrap: ipfs.bootstrap()?,
                 max_connections: ipfs.max_connections,
                 max_sends: ipfs.max_sends,
+                max_unanswered: ipfs.max_unanswered,
                 dht: p2p::DHT,
                 idle: p2p::IDLE,
                 public_only: true,

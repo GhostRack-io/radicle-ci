@@ -69,6 +69,9 @@ listen = "0.0.0.0:8080"
 # bootstrap = ["/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN"]
 # max_connections = 256
 # max_sends = 16
+# Its dials that got no answer in the last two minutes. On a network that limits
+# a machine's connections, keep this and max_connections together below it.
+# max_unanswered = 320
 
 [limits]
 max_uploads = 4
