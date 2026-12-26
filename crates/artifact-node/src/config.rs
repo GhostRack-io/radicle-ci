@@ -142,7 +142,7 @@ pub const DEFAULT_BOOTSTRAP: [&str; 7] = [
 ];
 
 fn default_max_connections() -> u32 {
-    256
+    768
 }
 
 fn default_max_sends() -> usize {
@@ -704,7 +704,7 @@ mod tests {
                 ipfs.max_sends,
                 ipfs.max_unanswered
             ),
-            (4001, 256, 16, 320)
+            (4001, 768, 16, 320)
         );
         assert_eq!(ipfs.announce().unwrap().len(), 2);
         assert_eq!(ipfs.bootstrap().unwrap().len(), DEFAULT_BOOTSTRAP.len());

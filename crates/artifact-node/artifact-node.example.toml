@@ -67,7 +67,7 @@ listen = "0.0.0.0:8080"
 # key_file = "/var/lib/ghostrack-artifact-node/ipfs.key"
 # The defaults: Kubo's Amino bootstrap peers and these limits.
 # bootstrap = ["/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN"]
-# max_connections = 256
+# max_connections = 768
 # max_sends = 16
 # Its dials that got no answer in the last two minutes. On a network that limits
 # a machine's connections, keep this and max_connections together below it.
