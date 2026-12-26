@@ -3014,6 +3014,26 @@ fn the_log_filter_keeps_peer_addresses_out() {
             tracing::error!(target: $target, "peer of {}", $target);
         )*};
     }
+    macro_rules! passes {
+        ($level:ident, $target:literal) => {{
+            let before = lines.text().len();
+            tracing::$level!(target: $target, "a line");
+            lines.text().len() > before
+        }};
+    }
+    // The address a client sent as its server name, and the runs of the
+    // garbage collector the node has no use for, are dropped.
+    assert!(!passes!(warn, "rustls::msgs::handshake"));
+    assert!(passes!(error, "rustls::common_state"));
+    assert!(!passes!(info, "iroh_blobs::store::gc"));
+    assert!(passes!(warn, "iroh_blobs::store::gc"));
+    assert!(passes!(error, "iroh_blobs::store::gc"));
+    assert!(passes!(info, "iroh_blobs::store::fs"));
+    assert!(passes!(info, "ghostrack_artifact_node::queue"));
+    // The backing stores' clients keep their warnings.
+    assert!(passes!(warn, "russh::client"));
+    assert!(passes!(warn, "hyper_util::client"));
+    lines.0.lock().unwrap().clear();
     logs!(
         "iroh::socket::transports",
         "iroh::protocol",

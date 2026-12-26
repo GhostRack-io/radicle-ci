@@ -59,13 +59,24 @@ use self::local::Local;
 /// the libp2p and iroh stacks, whose lines and spans carry peer IDs and
 /// addresses: the node logs no peer address, as its HTTP listeners do not.
 /// A directive covers every target it is the start of, so `iroh_blobs`,
-/// whose store errors name no peer, is turned on again.
+/// whose store errors name no peer, is turned on again. Two of the targets
+/// that are on are held to a higher level:
+///
+/// - rustls warns of a client that sends an address as its server name, and
+///   prints it. Its errors name no peer
+/// - iroh-blobs' garbage collector has a line for every run the node has no
+///   use for, every 30 s
+///
+/// The others stay on by default rather than off: the SSH and HTTP clients'
+/// warnings tell why a backing store does not answer, and none of the
+/// crates' lines at INFO and above holds a peer's address.
 pub const LOG_FILTER: &str = "info,libp2p=off,libp2p_core=off,libp2p_swarm=off,\
     libp2p_tcp=off,libp2p_quic=off,libp2p_dns=off,libp2p_noise=off,libp2p_yamux=off,\
     libp2p_identify=off,libp2p_ping=off,libp2p_kad=off,libp2p_stream=off,\
     libp2p_connection_limits=off,multistream_select=off,yamux=off,quinn=off,\
     quinn_proto=off,quinn_udp=off,hickory_resolver=off,hickory_proto=off,hickory_net=off,\
-    iroh=off,iroh_relay=off,iroh_blobs=info,noq=off,noq_proto=off,noq_udp=off";
+    iroh=off,iroh_relay=off,iroh_blobs=info,iroh_blobs::store::gc=warn,noq=off,noq_proto=off,\
+    noq_udp=off,rustls=error";
 
 /// The longest a connection to either listener may move no byte: above an
 /// upload body's own bound ([`upload::BODY_IDLE`]), which answers first. It
