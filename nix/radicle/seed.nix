@@ -299,6 +299,11 @@ in
       environment = {
         RUST_LOG = "info";
         RUST_BACKTRACE = "1";
+        # Bursts, such as all peers reconnecting, fill gigabytes, and glibc
+        # keeps the freed memory in per-thread arenas. Return it instead.
+        MALLOC_ARENA_MAX = "2";
+        MALLOC_MMAP_THRESHOLD_ = "131072";
+        MALLOC_TRIM_THRESHOLD_ = "131072";
       };
       serviceConfig = {
         Restart = "always";
