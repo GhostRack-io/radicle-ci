@@ -23,11 +23,6 @@ when the interval is over, and only the newest by then.
 
 The default is 0, which relays every inventory as before.
 
-An announcement keeps its identifier when a newer one replaces it, so
-`relayed_by` mixed the peers that sent either. A peer that had sent only
-the older one was not sent the newer. Start over with each new version,
-whatever the interval.
-
 diff -ruN a/crates/radicle/src/node/config.rs b/crates/radicle/src/node/config.rs
 --- a/crates/radicle/src/node/config.rs
 +++ b/crates/radicle/src/node/config.rs
@@ -43,7 +38,7 @@ diff -ruN a/crates/radicle/src/node/config.rs b/crates/radicle/src/node/config.r
      /// Maximum number of concurrent fetches per peer connection.
      pub fetch_concurrency: LimitFetchConcurrency,
  
-@@ -805,6 +810,29 @@
+@@ -826,6 +831,29 @@
      }
  }
  
@@ -77,16 +72,16 @@ diff -ruN a/crates/radicle-cli/examples/rad-config.md b/crates/radicle-cli/examp
 --- a/crates/radicle-cli/examples/rad-config.md
 +++ b/crates/radicle-cli/examples/rad-config.md
 @@ -26,6 +26,7 @@
-       "routingMaxSize": 1000,
-       "routingMaxAge": 604800,
+       "routingMaxSize": 1000000,
+       "routingMaxAge": 2592000,
        "gossipMaxAge": 1209600,
 +      "inventoryRelayInterval": 0,
        "fetchConcurrency": 1,
        "maxOpenFiles": 4096,
        "rate": {
 @@ -271,6 +272,7 @@
-             "routingMaxSize": 1000,
-             "routingMaxAge": 604800,
+             "routingMaxSize": 1000000,
+             "routingMaxAge": 2592000,
              "gossipMaxAge": 1209600,
 +            "inventoryRelayInterval": 0,
              "fetchConcurrency": 1,
@@ -107,8 +102,8 @@ diff -ruN a/crates/radicle-cli/examples/rad-config.md b/crates/radicle-cli/examp
 diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 --- a/crates/radicle-node/src/tests.rs
 +++ b/crates/radicle-node/src/tests.rs
-@@ -1281,6 +1281,279 @@
-     );
+@@ -1666,6 +1666,279 @@
+     assert!(bob.lookup(zeta).unwrap().remote.contains(amy.nid()));
  }
  
 +/// The inventory relay interval used in the tests below.
@@ -145,7 +140,7 @@ diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 +    let mut amy = amy_with_inventory_relay_interval();
 +    let bob = Peer::bob();
 +    let cid = Peer::cid();
-+    let inventory = BoundedVec::try_from(arbitrary::vec(1)).unwrap();
++    let inventory = Inventory::try_from(arbitrary::vec::<RepoId>(1)).unwrap();
 +    let now = Timestamp::from(LocalTime::now());
 +    let inventory_at = |timestamp| {
 +        Message::inventory(
@@ -349,7 +344,7 @@ diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 +                Message::Announcement(Announcement {
 +                    message: AnnouncementMessage::Inventory(InventoryAnnouncement { inventory, .. }),
 +                    ..
-+                }) => Some(inventory.to_vec().into_iter().collect::<BTreeSet<_>>()),
++                }) => Some(inventory.iter().copied().collect::<BTreeSet<_>>()),
 +                _ => None,
 +            })
 +            .collect::<Vec<_>>()
@@ -398,7 +393,7 @@ diff -ruN a/crates/radicle-protocol/src/service/gossip/store.rs b/crates/radicle
  use radicle::crypto::Signature;
  use sqlite as sql;
  use thiserror::Error;
-@@ -49,6 +50,18 @@
+@@ -106,6 +107,18 @@
      /// Set whether or not a message should be relayed.
      fn set_relay(&mut self, id: AnnouncementId, relay: RelayStatus) -> Result<(), Error>;
  
@@ -417,7 +412,7 @@ diff -ruN a/crates/radicle-protocol/src/service/gossip/store.rs b/crates/radicle
      /// Return messages that should be relayed.
      fn relays(&mut self, now: Timestamp) -> Result<Vec<(AnnouncementId, Announcement)>, Error>;
  
-@@ -156,15 +169,56 @@
+@@ -264,15 +277,56 @@
          Ok(())
      }
  
@@ -475,7 +470,7 @@ diff -ruN a/crates/radicle-protocol/src/service/gossip/store.rs b/crates/radicle
  
          let mut rows = stmt
              .into_iter()
-@@ -280,6 +334,8 @@
+@@ -400,6 +454,8 @@
      Relay,
      DontRelay,
      RelayedAt(Timestamp),
@@ -484,7 +479,7 @@ diff -ruN a/crates/radicle-protocol/src/service/gossip/store.rs b/crates/radicle
  }
  
  impl sql::BindableWithIndex for RelayStatus {
-@@ -288,6 +344,7 @@
+@@ -408,6 +464,7 @@
              Self::Relay => sql::Value::Null.bind(stmt, i),
              Self::DontRelay => sql::Value::Integer(-1).bind(stmt, i),
              Self::RelayedAt(t) => t.bind(stmt, i),
@@ -495,7 +490,7 @@ diff -ruN a/crates/radicle-protocol/src/service/gossip/store.rs b/crates/radicle
 diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src/service.rs
 --- a/crates/radicle-protocol/src/service.rs
 +++ b/crates/radicle-protocol/src/service.rs
-@@ -373,6 +373,10 @@
+@@ -395,6 +395,10 @@
      last_announce: LocalTime,
      /// Timestamp of last local inventory announced.
      last_inventory: LocalTime,
@@ -506,7 +501,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
      /// Last timestamp used for announcements.
      last_timestamp: Timestamp,
      /// Time when the service was initialized, or `None` if it wasn't initialized.
-@@ -421,6 +425,17 @@
+@@ -456,6 +460,17 @@
              }
          };
  
@@ -524,16 +519,16 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
          // Populate refs database. This is only useful as part of the upgrade process for nodes
          // that have been online since before the refs database was created.
          match self.db.refs().count() {
-@@ -603,6 +618,8 @@
+@@ -639,6 +654,8 @@
              last_timestamp,
              last_announce: LocalTime::default(),
              last_inventory: LocalTime::default(),
 +            last_inventory_sent: LocalTime::default(),
 +            inventory_held: false,
-             started_at: None,     // Updated on initialize.
-             last_online_at: None, // Updated on initialize.
-             emitter,
-@@ -771,6 +788,9 @@
+             started_at: None, // Updated on initialize.
+             replay_since: HashMap::new(),
+             startup_since: None, // Updated on initialize.
+@@ -818,6 +835,9 @@
              if let Err(e) = self.relay_announcements() {
                  warn!(target: "service", "Failed to relay stored announcements: {e}");
              }
@@ -543,24 +538,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
              self.outbox.wakeup(GOSSIP_INTERVAL);
              self.last_gossip = now;
          }
-@@ -1501,13 +1521,14 @@
-                     "Stored announcement from {announcer} to be broadcast in {} (t={timestamp})",
-                     (self.last_gossip + GOSSIP_INTERVAL) - self.clock
-                 );
--                // Keep track of who relayed the message for later.
-+                // Keep track of who relayed the message for later. The message is new,
-+                // so whoever relayed the one it replaces doesn't have it yet.
-                 if self.relayed_by.len() >= RELAYED_BY_LIMIT {
-                     // Announcements stored but never relayed (a node that does
-                     // not relay) would otherwise stay here forever.
-                     self.relayed_by.clear();
-                 }
--                self.relayed_by.entry(id).or_default().push(*relayer);
-+                self.relayed_by.insert(id, vec![*relayer]);
- 
-                 // Decide whether or not to relay this message, if it's fresh.
-                 // To avoid spamming peers on startup with historical gossip messages,
-@@ -1824,10 +1845,13 @@
+@@ -1937,10 +1957,13 @@
                      && self.config.is_relay()
                  {
                      if let AnnouncementMessage::Inventory(_) = ann.message {
@@ -575,7 +553,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
                          {
                              warn!(target: "service", "Failed to set relay flag for message: {e}");
                              return Ok(());
-@@ -2390,6 +2414,7 @@
+@@ -2548,6 +2571,7 @@
      }
  
      /// Announce our inventory to all connected peers, unless it was already announced.
@@ -583,7 +561,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
      fn announce_inventory(&mut self) {
          let timestamp = self.inventory.timestamp.to_local_time();
  
-@@ -2397,6 +2422,12 @@
+@@ -2555,6 +2579,12 @@
              debug!(target: "service", "Skipping redundant inventory announcement (t={})", self.inventory.timestamp);
              return;
          }
@@ -596,7 +574,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
          let msg = AnnouncementMessage::from(self.inventory.clone());
  
          self.outbox.announce(
-@@ -2405,6 +2436,8 @@
+@@ -2563,6 +2593,8 @@
              self.db.gossip_mut(),
          );
          self.last_inventory = timestamp;

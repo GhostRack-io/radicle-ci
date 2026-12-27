@@ -14,10 +14,12 @@ memory back:
 - A transport's write buffer grows to whatever was queued for its peer
   and kept that capacity for the life of the connection. Shrink it to
   64 KiB once it has been sent.
-- `Service::relayed_by` gained an entry for every announcement relayed and
-  never lost one. Take an announcement's relayers out when it is relayed,
-  the only place they are read, and clear the map if it still reaches
-  65536 entries (a node that stores announcements without relaying them).
+- `Service::relayed_by` keeps an entry for every subject ever announced,
+  with every peer that ever sent it to us. Only an inventory waits before
+  it is relayed, so do not remember the peers for other announcements.
+  Start over once there are 65536 inventories or 2 million peers in all
+  entries, about 150 MB. At worst, a peer is sent back an inventory it
+  sent us.
 
 diff -ruN a/crates/radicle-node/src/reactor/transport.rs b/crates/radicle-node/src/reactor/transport.rs
 --- a/crates/radicle-node/src/reactor/transport.rs
@@ -32,7 +34,7 @@ diff -ruN a/crates/radicle-node/src/reactor/transport.rs b/crates/radicle-node/s
  /// Transport is an adaptor around a specific [`Session`] (implementing
  /// session management, including optional handshake, encoding, etc.) to be used
  /// as a transport resource in a [`crate::reactor::Reactor`].
-@@ -263,6 +266,13 @@
+@@ -267,6 +270,13 @@
                  n += match self.session.write(slice) {
                      Ok(n) => {
                          self.write_buffer.drain(..n);
@@ -61,9 +63,9 @@ diff -ruN a/crates/radicle-node/src/reactor.rs b/crates/radicle-node/src/reactor
  
      /// Unregister listener resource from the reactor poll and handover it to the [`ReactionHandler`] via
      /// [`ReactionHandler::handover_listener`].
-@@ -499,7 +502,8 @@
-                 self.service
-                     .listener_registered(token, &self.listeners[&token]);
+@@ -498,7 +501,8 @@
+                 let listener = self.listeners.entry(token).insert_entry(listener);
+                 self.service.listener_registered(token, listener.get());
              }
 -            Action::RegisterTransport(token, mut transport) => {
 +            Action::RegisterTransport(token, transport) => {
@@ -74,29 +76,28 @@ diff -ruN a/crates/radicle-node/src/reactor.rs b/crates/radicle-node/src/reactor
 diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
 --- a/crates/radicle-node/src/wire.rs
 +++ b/crates/radicle-node/src/wire.rs
-@@ -556,7 +556,7 @@
+@@ -523,7 +523,7 @@
+                     },
+                 );
+                 self.actions
+-                    .push_back(Action::RegisterTransport(token, transport));
++                    .push_back(Action::RegisterTransport(token, Box::new(transport)));
+             }
+             Err(err) => {
+                 logger::establish_connection(&addr, &err);
+@@ -633,7 +633,9 @@
  
                  self.inbound.insert(token);
-                 self.actions
+-                self.actions
 -                    .push_back(reactor::Action::RegisterTransport(token, transport))
-+                    .push_back(reactor::Action::RegisterTransport(token, Box::new(transport)))
++                self.actions.push_back(reactor::Action::RegisterTransport(
++                    token,
++                    Box::new(transport),
++                ))
              }
              Err(err) => {
                  log::error!(target: "wire", "Error listening for inbound connections: {err}");
-@@ -985,8 +985,10 @@
-                                 target: "wire",
-                                 "Registering outbound transport for {node_id}.."
-                             );
--                            self.actions
--                                .push_back(reactor::Action::RegisterTransport(token, transport));
-+                            self.actions.push_back(reactor::Action::RegisterTransport(
-+                                token,
-+                                Box::new(transport),
-+                            ));
-                         }
-                         Err(err) => {
-                             logger::establish_connection(&addr, &err);
-@@ -1081,10 +1083,22 @@
+@@ -1135,10 +1137,22 @@
                  }
              }
          }
@@ -117,49 +118,241 @@ diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
 +/// Capacity the action queue keeps once it has drained.
 +const ACTIONS_RETAINED: usize = 1024;
 +
- /// Establish a new outgoing connection.
- pub fn dial(
-     remote_addr: NetAddr<HostName>,
+ /// Check the actual TCP endpoint. DNS names are checked after resolution
+ /// so peer selection never performs a blocking DNS lookup.
+ pub(crate) fn has_route(addr: &Address, config: &radicle::node::Config) -> bool {
 diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src/service.rs
 --- a/crates/radicle-protocol/src/service.rs
 +++ b/crates/radicle-protocol/src/service.rs
-@@ -95,6 +95,8 @@
+@@ -97,6 +97,10 @@
  pub const MAX_LATENCIES: usize = 16;
  /// Maximum time difference between the local time, and an announcement timestamp.
  pub const MAX_TIME_DELTA: LocalDuration = LocalDuration::from_mins(60);
-+/// Most announcements whose relayers are remembered until they are relayed.
++/// Most inventories whose relayers are remembered.
 +const RELAYED_BY_LIMIT: usize = 65_536;
++/// Most relayers remembered for all of them together: about 150 MB at most.
++const RELAYERS_LIMIT: usize = 2_000_000;
  /// Maximum attempts to connect to a peer before we give up.
  pub const MAX_CONNECTION_ATTEMPTS: usize = 3;
  /// How far back from the present time should we request gossip messages when connecting to a peer,
-@@ -1490,6 +1492,11 @@
-                     (self.last_gossip + GOSSIP_INTERVAL) - self.clock
-                 );
-                 // Keep track of who relayed the message for later.
-+                if self.relayed_by.len() >= RELAYED_BY_LIMIT {
-+                    // Announcements stored but never relayed (a node that does
-+                    // not relay) would otherwise stay here forever.
-+                    self.relayed_by.clear();
-+                }
-                 self.relayed_by.entry(id).or_default().push(*relayer);
+@@ -359,9 +363,9 @@
+     sessions: Sessions,
+     /// Clock. Tells the time.
+     clock: LocalTime,
+-    /// The latest version of each announcement we have seen, and who relayed that version to us.
++    /// The latest version of each inventory we have seen, and who relayed that version to us.
+     /// We keep track of this to ensure that we do not relay it back to them.
+-    relayed_by: HashMap<AnnouncementSubject, AnnouncementRelayers>,
++    relayed_by: RelayedBy,
+     /// Refs heard through relays before we could fetch from their announcer.
+     deferred_refs: HashMap<NodeId, DeferredRefs>,
+     /// I/O outbox.
+@@ -618,7 +622,7 @@
+             sessions,
+             fetcher,
+             filter: Filter::empty(),
+-            relayed_by: HashMap::default(),
++            relayed_by: RelayedBy::default(),
+             deferred_refs: HashMap::new(),
+             last_idle: LocalTime::default(),
+             last_gossip: LocalTime::default(),
+@@ -1590,21 +1594,11 @@
+             }
+         }
  
-                 // Decide whether or not to relay this message, if it's fresh.
-@@ -2321,7 +2328,9 @@
+-        // Keep track of who relayed the latest version of the message for later, including
+-        // duplicates of it.
+-        let entry = self
+-            .relayed_by
+-            .entry(AnnouncementSubject::from(announcement))
+-            .or_insert_with(|| AnnouncementRelayers {
+-                timestamp,
+-                relayers: Vec::new(),
+-            });
+-        if entry.timestamp < timestamp {
+-            entry.timestamp = timestamp;
+-            entry.relayers.clear();
+-        }
+-        if entry.timestamp == timestamp && !entry.relayers.contains(relayer) {
+-            entry.relayers.push(*relayer);
++        // Keep track of who relayed the latest version of an inventory for later, including
++        // duplicates of it. Other messages do not wait: they are relayed now or never.
++        if let AnnouncementMessage::Inventory(_) = message {
++            self.relayed_by
++                .record(AnnouncementSubject::from(announcement), timestamp, relayer);
+         }
  
-     fn relay(&mut self, id: gossip::AnnouncementId, ann: Announcement) {
+         // Discard announcement messages we've already seen; otherwise, update our last seen time.
+@@ -1942,7 +1936,7 @@
+                             return Ok(());
+                         }
+                     } else {
+-                        self.relay(ann);
++                        self.relay(ann, Some(relayer));
+                     }
+                 }
+             }
+@@ -2487,10 +2481,13 @@
+         self.last_timestamp
+     }
+ 
+-    fn relay(&mut self, ann: Announcement) {
++    /// Relay a message to all but the peers who sent it to us. If it did not wait, that is
++    /// `relayer`, otherwise those in `relayed_by`.
++    fn relay(&mut self, ann: Announcement, relayer: Option<&NodeId>) {
          let announcer = ann.node;
--        let relayed_by = self.relayed_by.get(&id);
-+        // Who relayed this announcement is only needed now; dropping it here
-+        // keeps the map from growing with every announcement ever relayed.
-+        let relayed_by = self.relayed_by.remove(&id);
-         let rid = if let AnnouncementMessage::Refs(RefsAnnouncement { rid, .. }) = ann.message {
-             Some(rid)
-         } else {
-@@ -2335,6 +2344,7 @@
+         let relayed_by = self
+             .relayed_by
++            .entries
+             .get(&AnnouncementSubject::from(&ann))
+             .filter(|entry| entry.timestamp == ann.timestamp())
+             .map(|entry| &entry.relayers);
+@@ -2505,9 +2502,10 @@
+         let relay_to = self
+             .sessions
              .connected()
++            .filter(|(id, _)| Some(*id) != relayer)
              .filter(|(id, _)| {
                  relayed_by
-+                    .as_ref()
-                     .map(|relayers| !relayers.contains(id))
+-                    .map(|relayers| !relayers.contains(id))
++                    .map(|relayers| !relayers.contains(*id))
                      .unwrap_or(true) // If there are no relayers we let it through.
              })
+             .filter(|(id, _)| **id != announcer)
+@@ -2547,7 +2545,7 @@
+                 // Don't relay our own stored gossip messages.
+                 continue;
+             }
+-            self.relay(msg);
++            self.relay(msg, None);
+         }
+         Ok(())
+     }
+@@ -3005,7 +3003,45 @@
+ #[derive(Debug)]
+ struct AnnouncementRelayers {
+     timestamp: Timestamp,
+-    relayers: Vec<NodeId>,
++    relayers: HashSet<NodeId>,
++}
++
++/// Who relayed the latest version of each announcement.
++#[derive(Debug, Default)]
++struct RelayedBy {
++    entries: HashMap<AnnouncementSubject, AnnouncementRelayers>,
++    /// The number of relayers in all entries.
++    relayers: usize,
++}
++
++impl RelayedBy {
++    /// Record that `relayer` sent us the version of `subject` from `timestamp`.
++    fn record(&mut self, subject: AnnouncementSubject, timestamp: Timestamp, relayer: &NodeId) {
++        // An entry is never removed, and holds every peer that ever sent us that version,
++        // connected or not. Start over instead of growing with them. At worst, a peer is sent
++        // back what it sent us.
++        if self.relayers >= RELAYERS_LIMIT
++            || (self.entries.len() >= RELAYED_BY_LIMIT && !self.entries.contains_key(&subject))
++        {
++            *self = Self::default();
++        }
++        let entry = self
++            .entries
++            .entry(subject)
++            .or_insert_with(|| AnnouncementRelayers {
++                timestamp,
++                relayers: HashSet::new(),
++            });
++        if entry.timestamp < timestamp {
++            self.relayers -= entry.relayers.len();
++            entry.timestamp = timestamp;
++            // A cleared set would keep its memory.
++            entry.relayers = HashSet::new();
++        }
++        if entry.timestamp == timestamp && entry.relayers.insert(*relayer) {
++            self.relayers += 1;
++        }
++    }
+ }
+ 
+ /// The subject of an announcement, regardless of its version.
+@@ -3100,3 +3136,80 @@
+         &mut self.0
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const NOW: Timestamp = Timestamp::EPOCH;
++
++    /// A different node for every number.
++    fn node(n: usize) -> NodeId {
++        let mut key = [0; 32];
++        key[..8].copy_from_slice(&n.to_be_bytes());
++        NodeId::from(key)
++    }
++
++    fn inventory(n: usize) -> AnnouncementSubject {
++        AnnouncementSubject::Inventory(node(n))
++    }
++
++    #[test]
++    fn relayed_inventories_are_bounded() {
++        let mut relayed_by = RelayedBy::default();
++        let (bob, cid) = (node(0), node(1));
++
++        for n in 0..RELAYED_BY_LIMIT {
++            relayed_by.record(inventory(n), NOW, &bob);
++        }
++        // An inventory that is known does not need room.
++        relayed_by.record(inventory(0), NOW, &cid);
++        assert_eq!(relayed_by.entries.len(), RELAYED_BY_LIMIT);
++        assert_eq!(
++            relayed_by.entries[&inventory(0)].relayers,
++            HashSet::from([bob, cid])
++        );
++        // A new one does.
++        relayed_by.record(inventory(RELAYED_BY_LIMIT), NOW, &bob);
++        assert_eq!(relayed_by.entries.len(), 1);
++        assert_eq!(relayed_by.relayers, 1);
++    }
++
++    #[test]
++    fn relayers_are_bounded() {
++        let mut relayed_by = RelayedBy::default();
++
++        // A few inventories, each sent by very many peers.
++        for n in 0..RELAYERS_LIMIT {
++            relayed_by.record(inventory(n % 2), NOW, &node(n));
++        }
++        assert_eq!(relayed_by.entries.len(), 2);
++        assert_eq!(relayed_by.relayers, RELAYERS_LIMIT);
++
++        relayed_by.record(inventory(0), NOW, &node(RELAYERS_LIMIT));
++        assert_eq!(relayed_by.entries.len(), 1);
++        assert_eq!(relayed_by.relayers, 1);
++    }
++
++    #[test]
++    fn newer_inventory_forgets_relayers() {
++        let mut relayed_by = RelayedBy::default();
++
++        for n in 0..1000 {
++            relayed_by.record(inventory(0), NOW, &node(n));
++            relayed_by.record(inventory(1), NOW, &node(n));
++            // A peer counts once.
++            relayed_by.record(inventory(1), NOW, &node(n));
++        }
++        assert_eq!(relayed_by.relayers, 2000);
++
++        relayed_by.record(inventory(0), NOW + 1, &node(0));
++        // An older version does not count.
++        relayed_by.record(inventory(0), NOW, &node(1));
++        assert_eq!(relayed_by.relayers, 1001);
++
++        let relayers = &relayed_by.entries[&inventory(0)].relayers;
++        assert_eq!(*relayers, HashSet::from([node(0)]));
++        assert!(relayers.capacity() < 100, "Their memory is given back");
++    }
++}

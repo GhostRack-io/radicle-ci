@@ -1,11 +1,12 @@
 Subject: [PATCH] protocol: Remember which repositories are public
 
 A subscribe is answered with every stored refs announcement the filter
-matches, and each one opened its repository and read the identity
-document to check that the peer may see it. That takes about 5 ms, most of
-it opening pack files. A seed with 16,000 repositories and 41,000
-announcements a day stopped for more than 200 s on every new peer: the
-other peers timed out, reconnected and subscribed again.
+matches. For each page of them, every repository named is opened and its
+identity document read, to check that the peer may see it. That takes about
+5 ms, most of it opening pack files, and is repeated for every peer. When
+it was done for each announcement at once, a seed with 16,000 repositories
+and 41,000 announcements a day stopped for more than 200 s on every new
+peer: the other peers timed out, reconnected and subscribed again.
 
 A public repository is visible to everyone, so remember that answer. The
 entry holds the modification time of the file with the canonical identity
@@ -15,13 +16,13 @@ file was last written at least a second before the document was read.
 Private repositories are read each time, as before. The documents read
 when the node starts fill the map, so the first subscribe is fast too.
 
-Relaying an announcement asks the same question for every connected peer
-and uses the same answer.
+Relaying an announcement opened the repository once for every connected
+peer, and uses the same answer now.
 
 diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 --- a/crates/radicle-node/src/tests.rs
 +++ b/crates/radicle-node/src/tests.rs
-@@ -875,6 +875,109 @@
+@@ -1166,6 +1166,109 @@
      );
  }
  
@@ -148,9 +149,9 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
  use self::policy::NamespacesError;
 +use self::visibility::PublicRepos;
  
- /// How often to run the "idle" task.
- pub const IDLE_INTERVAL: LocalDuration = LocalDuration::from_secs(30);
-@@ -357,6 +359,8 @@
+ /// Yield to the reactor between pages of historical gossip.
+ pub const REPLAY_INTERVAL: LocalDuration = LocalDuration::from_millis(100);
+@@ -379,6 +381,8 @@
      limiter: RateLimiter,
      /// Current seeded repositories bloom filter.
      filter: Filter,
@@ -159,7 +160,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
      /// Last time the service was idle.
      last_idle: LocalTime,
      /// Last time the gossip messages were relayed.
-@@ -440,10 +444,15 @@
+@@ -475,10 +479,15 @@
          let mut inventory = BTreeSet::new();
          let mut private = BTreeSet::new();
  
@@ -175,30 +176,32 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
              // If we're not seeding this repo, just skip it.
              if !self.policies.is_seeding(&rid)? {
                  debug!(target: "service", "Local repository {rid} is not seeded");
-@@ -585,6 +594,7 @@
+@@ -620,6 +629,7 @@
              sessions,
              fetcher,
              filter: Filter::empty(),
 +            public: PublicRepos::default(),
-             relayed_by: HashMap::default(),
+             relayed_by: RelayedBy::default(),
+             deferred_refs: HashMap::new(),
              last_idle: LocalTime::default(),
-             last_gossip: LocalTime::default(),
-@@ -1852,13 +1862,7 @@
-                             // it should be visible to the peer or not, so we default to `false`.
-                             if let AnnouncementMessage::Refs(RefsAnnouncement { rid, .. }) =
-                                 &ann.message
--                                && !self
--                                    .storage
--                                    .get(*rid)
--                                    .ok()
--                                    .flatten()
--                                    .map(|doc| doc.is_visible_to(&(*remote).into()))
--                                    .unwrap_or(false)
-+                                && !self.public.is_visible_to(&self.storage, *rid, remote)
-                             {
-                                 continue;
-                             }
-@@ -2354,12 +2358,7 @@
+@@ -2036,13 +2046,9 @@
+             // Several nodes can announce the same repository. Check visibility
+             // once per page, defaulting to hidden on lookup failure.
+             if let AnnouncementMessage::Refs(RefsAnnouncement { rid, .. }) = &ann.message
+-                && !*visible.entry(*rid).or_insert_with(|| {
+-                    self.storage
+-                        .get(*rid)
+-                        .ok()
+-                        .flatten()
+-                        .is_some_and(|doc| doc.is_visible_to(&(*remote).into()))
+-                })
++                && !*visible
++                    .entry(*rid)
++                    .or_insert_with(|| self.public.is_visible_to(&self.storage, *rid, remote))
+             {
+                 continue;
+             }
+@@ -2510,12 +2516,7 @@
                      // Only relay this message if the peer is allowed to know about the
                      // repository. If we don't have the repository, return `false` because
                      // we can't determine if it's private or public.

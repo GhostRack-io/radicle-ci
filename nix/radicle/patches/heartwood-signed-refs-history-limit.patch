@@ -24,7 +24,7 @@ it is given.
 diff -ruN a/crates/radicle-fetch/src/handle.rs b/crates/radicle-fetch/src/handle.rs
 --- a/crates/radicle-fetch/src/handle.rs
 +++ b/crates/radicle-fetch/src/handle.rs
-@@ -88,6 +88,11 @@
+@@ -89,6 +89,11 @@
          self.repo.as_ref()
      }
  
@@ -34,8 +34,8 @@ diff -ruN a/crates/radicle-fetch/src/handle.rs b/crates/radicle-fetch/src/handle
 +    }
 +
      pub fn verified(&self, head: Oid) -> Result<Doc, DocError> {
-         Ok(self.repository().identity_doc_at(head)?.doc)
-     }
+         // During fetch, the candidate may be ahead of local `rad/id`, or the
+         // local identity history may not exist yet. Validate the document here;
 diff -ruN a/crates/radicle-fetch/src/lib.rs b/crates/radicle-fetch/src/lib.rs
 --- a/crates/radicle-fetch/src/lib.rs
 +++ b/crates/radicle-fetch/src/lib.rs
@@ -47,37 +47,40 @@ diff -ruN a/crates/radicle-fetch/src/lib.rs b/crates/radicle-fetch/src/lib.rs
  pub use state::{Config, FetchLimit, FetchResult};
  pub use transport::Transport;
  
-@@ -113,7 +114,7 @@
+@@ -115,7 +116,7 @@
          return Err(Error::ReplicateSelf);
      }
      let handshake = perform_handshake(handle)?;
--    let state = FetchState::default();
-+    let state = FetchState::cloning();
+-    let mut state = FetchState::default();
++    let mut state = FetchState::cloning();
      let result = state
          .run(handle, &handshake, config, remote, None)
-         .map_err(Error::Protocol);
+         .and_then(|result| {
 diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.rs
 --- a/crates/radicle-fetch/src/state.rs
 +++ b/crates/radicle-fetch/src/state.rs
-@@ -1,16 +1,21 @@
+@@ -1,19 +1,24 @@
 +use std::cell::{Cell, RefCell};
- use std::collections::{BTreeMap, BTreeSet};
+ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 -use std::time::Instant;
 +use std::io;
 +use std::path::Path;
 +use std::time::{Duration, Instant};
  
  use gix_protocol::Handshake;
+ use radicle::cob::{TypeName, TypedId, change::Storage as _, object};
  use radicle::crypto::PublicKey;
--use radicle::git::{Oid, fmt::Qualified};
--use radicle::identity::{Did, Doc, DocError};
-+use radicle::git::{Oid, fmt::Namespaced, fmt::Qualified};
-+use radicle::identity::{Did, Doc, DocError, RepoId};
+ use radicle::git::raw::ErrorExt as _;
+-use radicle::git::{Oid, fmt::Qualified, refs::storage::cob_with_namespace};
+-use radicle::identity::{Did, Doc, DocError, Identity};
++use radicle::git::{Oid, fmt::Namespaced, fmt::Qualified, refs::storage::cob_with_namespace};
++use radicle::identity::{Did, Doc, DocError, Identity, RepoId};
  
- use radicle::storage;
  use radicle::storage::git::Repository;
-+use radicle::storage::refs::sigrefs::git::{object, reference};
+ use radicle::storage::git::cob::DraftStore;
++use radicle::storage::refs::sigrefs::git as sigrefs_git;
  use radicle::storage::refs::{FeatureLevel, RefsAt};
+ use radicle::storage::{self, ReadRepository as _, WriteRepository as _};
  use radicle::storage::{
 -    Remote, RemoteId, RemoteRepository, Remotes, ValidateRepository, Validations, git::Validation,
 +    HasRepoId, Remote, RemoteId, RemoteRepository, Remotes, ValidateRepository, Validations,
@@ -85,7 +88,7 @@ diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.r
  };
  
  use crate::git::packfile::Keepfile;
-@@ -28,6 +33,14 @@
+@@ -31,6 +36,14 @@
  /// The data size limit, 5Gb, while fetching the data refs,
  /// i.e. `refs/heads`, `refs/tags`, `refs/cobs`, etc.
  pub const DEFAULT_FETCH_DATA_REFS_LIMIT: u64 = 1024 * 1024 * 1024 * 5;
@@ -100,7 +103,7 @@ diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.r
  
  pub mod error {
      use radicle::git::Oid;
-@@ -62,6 +75,11 @@
+@@ -69,6 +82,11 @@
          },
          #[error("canonical 'refs/rad/id' is missing")]
          MissingRadId,
@@ -109,15 +112,19 @@ diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.r
 +            super::HISTORY_LIMIT
 +        )]
 +        HistoryTooLong,
-         #[error(transparent)]
-         RefdbUpdate(#[from] repository::error::Update),
-         #[error(transparent)]
-@@ -166,9 +184,19 @@
+         #[error("cloned identity {local} does not verify advertised identity {advertised}")]
+         UnverifiedIdentity { advertised: Oid, local: Oid },
+         #[error("could not set the local identity head: {0}")]
+@@ -178,6 +196,8 @@
      /// within the state, so that when the state is dropped, it also attempts to
      /// delete the files to release the locks on the packfiles.
      keepfiles: Vec<Keepfile>,
 +    /// The repository is not stored yet.
 +    cloning: bool,
+ }
+ 
+ fn cob_id(name: &Qualified) -> Option<TypedId> {
+@@ -212,6 +232,14 @@
  }
  
  impl FetchState {
@@ -129,19 +136,36 @@ diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.r
 +        }
 +    }
 +
-     /// Remove all tips associated with this `remote` in the
-     /// `FetchState`.
-     pub fn prune(&mut self, remote: &PublicKey) {
-@@ -306,7 +334,7 @@
+     /// Evaluate proposed identity tips before writing them. Losing a deciding
+     /// vote can invalidate the local head even if no individual tip rewinds.
+     fn preserve_identity(
+@@ -458,14 +486,14 @@
          R: AsRef<Repository>,
          S: transport::ConnectionStream,
      {
 -        let remotes: Vec<_> = match refs_at {
 +        let mut remotes: Vec<_> = match refs_at {
              Some(refs_at) => {
+                 for r in &refs_at {
+                     discovered.remove(&r.remote);
+                 }
                  let sigrefs_at = stage::SigrefsAt {
                      remote,
-@@ -358,10 +386,43 @@
+-                    delegates,
++                    delegates: delegates.clone(),
+                     refs_at,
+                     discovered,
+                     blocked: handle.blocked.clone(),
+@@ -502,7 +530,7 @@
+                 let special_refs = stage::SpecialRefs {
+                     blocked: handle.blocked.clone(),
+                     remote,
+-                    delegates,
++                    delegates: delegates.clone(),
+                     followed: allowed,
+                     threshold,
+                     limit: limit.special,
+@@ -514,10 +542,43 @@
              }
          };
  
@@ -187,8 +211,8 @@ diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.r
 +        Ok(signed_refs)
      }
  
-     /// The finalization of the protocol exchange is as follows:
-@@ -702,6 +763,84 @@
+     pub(super) fn verify_clone(&self, repo: &Repository) -> Result<(), error::Protocol> {
+@@ -899,6 +960,89 @@
      }
  }
  
@@ -241,10 +265,14 @@ diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.r
 +    }
 +}
 +
-+impl<F: FnMut()> object::Reader for History<'_, F> {
-+    fn read_commit(&self, oid: &Oid) -> Result<Option<Vec<u8>>, object::error::ReadCommit> {
-+        self.check().map_err(object::error::ReadCommit::other)?;
-+        let commit = object::Reader::read_commit(self.repository, oid)?;
++impl<F: FnMut()> sigrefs_git::object::Reader for History<'_, F> {
++    fn read_commit(
++        &self,
++        oid: &Oid,
++    ) -> Result<Option<Vec<u8>>, sigrefs_git::object::error::ReadCommit> {
++        self.check()
++            .map_err(sigrefs_git::object::error::ReadCommit::other)?;
++        let commit = sigrefs_git::object::Reader::read_commit(self.repository, oid)?;
 +        self.count(commit.as_ref().map_or(0, Vec::len));
 +        Ok(commit)
 +    }
@@ -253,28 +281,29 @@ diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.r
 +        &self,
 +        commit: &Oid,
 +        path: &Path,
-+    ) -> Result<Option<object::Blob>, object::error::ReadBlob> {
-+        self.check().map_err(object::error::ReadBlob::other)?;
-+        let blob = object::Reader::read_blob(self.repository, commit, path)?;
++    ) -> Result<Option<sigrefs_git::object::Blob>, sigrefs_git::object::error::ReadBlob> {
++        self.check()
++            .map_err(sigrefs_git::object::error::ReadBlob::other)?;
++        let blob = sigrefs_git::object::Reader::read_blob(self.repository, commit, path)?;
 +        self.count(blob.as_ref().map_or(0, |blob| blob.bytes.len()));
 +        Ok(blob)
 +    }
 +}
 +
-+impl<F> reference::Reader for History<'_, F> {
++impl<F> sigrefs_git::reference::Reader for History<'_, F> {
 +    fn find_reference(
 +        &self,
 +        reference: &Namespaced,
-+    ) -> Result<Option<Oid>, reference::error::FindReference> {
-+        reference::Reader::find_reference(self.repository, reference)
++    ) -> Result<Option<Oid>, sigrefs_git::reference::error::FindReference> {
++        sigrefs_git::reference::Reader::find_reference(self.repository, reference)
 +    }
 +}
 +
  /// A cached version of [`Handle`] by using the underlying
  /// [`FetchState`]'s data for performing lookups.
  pub(crate) struct Cached<'a, R, S> {
-@@ -782,16 +921,6 @@
-         self.verified(oid).map(Some).map_err(error::Canonical::from)
+@@ -982,16 +1126,6 @@
+         Ok(Some(oid))
      }
  
 -    pub fn load(
@@ -290,13 +319,37 @@ diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.r
      #[allow(dead_code)]
      pub(crate) fn inspect(&self) {
          self.state.refs.inspect()
+@@ -1127,4 +1261,22 @@
+             panic!("an advertised invalid payload must not abort the fetch: {err}");
+         }
+     }
++
++    #[test]
++    fn history_limit() {
++        let NodeWithRepo { node, repo } = NodeWithRepo::default();
++        let remote = *node.signer.public_key();
++
++        let history = History::new(&repo, || {});
++        let refs = SignedRefs::load(remote, &history).unwrap();
++        assert!(refs.is_some());
++        assert!(!history.exceeded.get());
++        assert!(history.remaining.get() < HISTORY_LIMIT);
++
++        // The first read uses up what is left, the next one is refused.
++        let history = History::new(&repo, || {});
++        history.remaining.set(1);
++        assert!(SignedRefs::load(remote, &history).is_err());
++        assert!(history.exceeded.get());
++    }
+ }
 diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 --- a/crates/radicle-node/src/tests.rs
 +++ b/crates/radicle-node/src/tests.rs
-@@ -1498,6 +1498,46 @@
+@@ -1882,6 +1882,46 @@
+     );
  }
  
- #[test]
++#[test]
 +fn long_history_blocks_repository() {
 +    let storage = arbitrary::nonempty_storage(1);
 +    let stored = *storage.repos.keys().next().unwrap();
@@ -336,21 +389,20 @@ diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 +    assert_eq!(policy(&amy, &long), Some(false));
 +}
 +
-+#[test]
+ #[test]
  fn inventory_announce_interval() {
      let mut amy = amy_with_inventory_relay_interval();
-     let bob = Peer::bob();
 diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
 --- a/crates/radicle-node/src/wire.rs
 +++ b/crates/radicle-node/src/wire.rs
-@@ -395,7 +395,10 @@
+@@ -414,7 +414,10 @@
      fn worker_result(&mut self, task: TaskResult) {
          let nid = task.remote;
          let Some((fd, peer)) = self.peers.lookup_mut(&nid) else {
 -            log::debug!(target: "wire", "Peer {nid} not found; ignoring fetch result");
 +            log::debug!(target: "wire", "Peer {nid} not found; reporting our fetch result only");
 +            if let FetchResult::Initiator { rid, result } = task.result {
-+                self.service.fetched(rid, nid, result);
++                self.service.fetched(rid, nid, *result);
 +            }
              return;
          };
@@ -367,7 +419,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
  use radicle::node::events::{Event, Events};
  use radicle::node::{Config, NodeId};
  
-@@ -1086,6 +1086,13 @@
+@@ -1140,6 +1140,13 @@
          from: NodeId,
          result: Result<crate::worker::fetch::FetchResult, crate::worker::FetchError>,
      ) {
@@ -381,7 +433,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
          let cmd = fetcher::state::command::Fetched { from, rid };
          let fetcher::service::FetchCompleted { event, subscribers } = self.fetcher.fetched(cmd);
  
-@@ -1180,6 +1187,24 @@
+@@ -1234,6 +1241,24 @@
          }
      }
  

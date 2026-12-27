@@ -4,25 +4,25 @@
 # hash: a moved tag fails the fetch instead of changing the build.
 {
   radicle-node = {
-    version = "1.10.3";
-    srcHash = "sha256-xbVu+s4TQMc6fA8iUNq01y5lDxfC76Pwe6Z2rqA6C5Q=";
-    cargoHash = "sha256-zQ6XnDJt3pek0WzC0J8PY111LGuzZeSCZ1QxwYAhPWw=";
+    version = "1.11.0";
+    srcHash = "sha256-HhhCCUqmgrqnEyHB9JNr4tJsMTaTTVIYuLWLrNl1n0Q=";
+    cargoHash = "sha256-GepbFRGdaIR9YQjJzq0Toguds0VVu0MUTZ0H7V1oPak=";
   };
 
   # radicle-httpd, radicle-search and the explorer come from one repository,
   # built from the same commit.
   radicle-explorer-repo = {
-    rev = "442e58780f5b2d704aa63f0887c0b177a39391be";
-    date = "2026-11-17";
+    rev = "4b1b4b043a7089aac1fe08bc88142228fb48b7e9";
+    date = "2026-12-24";
   };
   radicle-httpd = {
-    version = "0.30.0";
-    hash = "sha256-JFTa2kA5iyNcBK+JOMDy4EOEaj5XukhODjBjprCssz4=";
-    cargoHash = "sha256-GDnQzjp4Ov5jvNGiGOO0pdJi2gcPQFlKIcs69xOLgmc=";
+    version = "0.32.0";
+    hash = "sha256-Z/U7W6cpjjR/ajlGrUaf0zraO2Ed78o11A8M5uC0LoM=";
+    cargoHash = "sha256-3qwEvMM6afREqZTe4/YISTIw0V9zpnp7GYiU4Mzacco=";
   };
   radicle-explorer = {
-    hash = "sha256-dinJ4dMUEUpVnNslFAFMyFCFKM7c2oD7eHg5nFbOcSo=";
-    npmDepsHash = "sha256-g1XfCGZiCxExMLlpqlDV0OLViyGtrb0eQSCJCceOer8=";
+    hash = "sha256-Tz4K3izNDh/04NQ32R2AognnMR5UMh7hOqGlxDINCiE=";
+    npmDepsHash = "sha256-XjLqOWF+ZCOG+s7VuPXZwHyy9RYhIYo2/K64rJ8gM3o=";
   };
 
   radicle-ci-broker = {
@@ -34,7 +34,7 @@
   radicle-artifact = {
     version = "0.23.3";
     # The seed nixpkgs names does not always answer.
-    seed = "iris.radicle.network";
+    seed = "oak.radicle.garden";
     hash = "sha256-FB2VxpKXd/ZG4Ffk0IOWEi0GaURTvLGqjIQ0ipsNT84=";
     cargoHash = "sha256-Kk5yKuNOEf3gu7XNzsQJ54tsCExg2uRzmp8LcVDAn0E=";
   };

@@ -4,6 +4,14 @@ final: prev:
 let
   pins = import ./pins.nix;
   explorerRepo = pins.radicle-explorer-repo;
+
+  # The node and radicle-httpd need libgit2 2.0, and nixpkgs has 1.9. Their
+  # libgit2-sys crate carries a copy, which nixpkgs' cargo hook forbids for
+  # every package; this runs after the hook. Remove it, and the buildInputs
+  # that leave libgit2 out, once the locked nixpkgs has libgit2 2.0.
+  useBundledLibgit2 = ''
+    export LIBGIT2_NO_VENDOR=0
+  '';
 in
 {
   radicle-node =
@@ -11,18 +19,25 @@ in
       inherit (pins.radicle-node) version srcHash cargoHash;
     }).overrideAttrs
       (old: {
+        buildInputs = [ ];
+        preBuild = old.preBuild + useBundledLibgit2;
+        nativeCheckInputs = old.nativeCheckInputs ++ [ final.openssh ];
+        # Our patches have tests in these two as well.
+        cargoTestFlags = old.cargoTestFlags ++ [
+          "--package=radicle-fetch"
+          "--package=radicle-protocol"
+        ];
+        # nixpkgs skips it by its name before 1.11.0.
+        checkFlags = old.checkFlags ++ [
+          "--skip=service::message::tests::node_announcement_validate"
+        ];
         patches = (old.patches or [ ]) ++ [
-          # Refuse a fetch whose remote sent no canonical rad/id instead of
-          # panicking the worker.
-          ./patches/heartwood-missing-rad-id.patch
-          # Upstream 2f930e3561: terminate transports whose socket is dead.
-          ./patches/heartwood-dead-socket.patch
           # Keep the action queue, the peers' write buffers and the relay map
           # bounded (GBs held after peers subscribed to a busy seed).
           ./patches/heartwood-bounded-queues.patch
-          # Remember which repositories are public instead of opening each one for
-          # every announcement a subscribing peer is sent (minutes at a time on
-          # a busy seed).
+          # Remember which repositories are public instead of opening each one
+          # again and again for the announcements peers are sent (minutes at a
+          # time on a busy seed).
           ./patches/heartwood-public-repos.patch
           # Limit how often one node's inventory is relayed, and our own sent:
           # limits.inventoryRelayInterval, off by default.
@@ -30,9 +45,6 @@ in
           # Read at most 4 GB of signed refs history per fetch, and block a
           # repository that cannot be cloned within that.
           ./patches/heartwood-signed-refs-history-limit.patch
-          # Repositories whose founder never published `rad/root` can be stored
-          # and pulled again. In 1.11.0.
-          ./patches/heartwood-founder-identity-root.patch
         ];
       });
 
@@ -44,12 +56,13 @@ in
       inherit (explorerRepo) rev;
       inherit (pins.radicle-httpd) hash;
     };
+    buildInputs = [ final.zstd ];
+    preBuild = (old.preBuild or "") + useBundledLibgit2;
+    # A test calls ps.
+    nativeCheckInputs = old.nativeCheckInputs ++ [ final.procps ];
     # The source root is explorer/, the patch paths start above it.
     patches = (old.patches or [ ]) ++ [
       ./patches/radicle-httpd-sort-by-id.patch
-      # Refuse commits and diffs over 10 MiB of file content: one took
-      # httpd to 7.5 GB.
-      ./patches/radicle-httpd-diff-limit.patch
     ];
     patchFlags = [ "-p2" ];
   });
@@ -70,9 +83,6 @@ in
       };
       patches = (old.patches or [ ]) ++ [
         ./patches/radicle-explorer-sort-all-by-activity.patch
-        # Say that a commit or diff is too large where radicle-httpd refuses it
-        # (radicle-httpd-diff-limit.patch), and keep such a patch's page.
-        ./patches/radicle-explorer-diff-too-large.patch
       ];
       doCheck = true;
       checkPhase = ''
