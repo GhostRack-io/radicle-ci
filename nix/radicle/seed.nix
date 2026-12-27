@@ -58,6 +58,11 @@ let
   });
 
   seeds = [
+    "z6MkmMcXpKKc9GvEsoJnxJVrUJXmQ6mjfFk4MvTZoNuvGyqB@seed1.oak.radicle.garden:8776"
+    "z6MkrH73xTTzF5MMKrYWyu6rbSs7U6fF5TZKQWmvSab5PHkZ@seed2.oak.radicle.garden:8776"
+  ];
+  # They have seeded nothing since 2026-12-22, but still relay announcements.
+  relays = [
     "z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@iris.radicle.network:8776"
     "z6Mkmqogy2qEM2ummccUthFEaaHvyYmYBYh3dbe9W4ebScxo@rosa.radicle.network:8776"
   ];
@@ -250,13 +255,18 @@ in
         node = {
           alias = "ghostrack";
           peers.type = "dynamic";
-          connect = seeds;
+          connect = seeds ++ relays;
           inherit (cfg) externalAddresses;
           network = "main";
           log = "INFO";
           relay = "always";
           limits = {
-            routingMaxSize = 1000;
+            # Rows, one per repository and node that has it. The node deletes
+            # the oldest rows beyond this, however new they are: a maximum below
+            # the current number makes it forget who has what. That was 219,000 on
+            # 2026-12-27, growing by 17,000 a day. Rows older than routingMaxAge go
+            # only above the maximum.
+            routingMaxSize = 500000;
             routingMaxAge = 604800;
             gossipMaxAge = 1209600;
             # Seconds between relays of one node's inventory (up to 65 KB per peer).
@@ -312,9 +322,10 @@ in
         LimitNOFILE = 65536;
         RuntimeDirectory = [ "radicle-node" ];
         RuntimeDirectoryPreserve = "yes";
-        # Run as the node's user inside its chroot, which owns the state
-        # directory. A root ("+") step still resolves names in the chroot,
-        # which has no /etc/passwd.
+        # The node runs `ssh -V` when it starts and exits if that fails. ssh
+        # looks its user up first, and the chroot has no /etc/passwd of its own.
+        BindReadOnlyPaths = [ "/etc/passwd" ];
+        # Run as the node's user, which owns the state directory.
         ExecStartPre = [
           "${pkgs.coreutils}/bin/mkdir -p ${home}/node"
           "${pkgs.coreutils}/bin/ln -sfn ${nodeRuntime}/node.db ${home}/node/node.db"
@@ -358,6 +369,10 @@ in
           LimitNOFILE = 65536;
           # One huge diff restarts httpd rather than starving the node.
           MemoryMax = "3G";
+          # Only httpd is told to stop: it ends its git processes itself, once
+          # the requests they serve are finished. It gets 20 seconds for that.
+          KillMode = "mixed";
+          TimeoutStopSec = 20;
           Restart = "always";
           RestartSec = 3;
         };

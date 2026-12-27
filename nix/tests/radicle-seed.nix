@@ -11,6 +11,9 @@ let
   conditions = name: lib.toList (services.${name}.unitConfig.ConditionPathExists or [ ]);
   hardDeps = name: services.${name}.requires ++ services.${name}.bindsTo ++ services.${name}.requisite;
 
+  inherit (config.services.radicle) settings;
+  inherit (settings.node) limits;
+
   # The body of the nginx location /raw/.
   rawLocation =
     let
@@ -38,7 +41,21 @@ let
     # Without it, a node that announces its inventory every few seconds costs
     # tens of Mbit/s: each one goes to every peer.
     "the node limits how often it relays an inventory" =
-      (config.services.radicle.settings.node.limits.inventoryRelayInterval or 0) > 0;
+      (limits.inventoryRelayInterval or 0) > 0;
+
+    # The node deletes the routes beyond the maximum, however new they are.
+    "the node keeps at least 500,000 routes" = (limits.routingMaxSize or 0) >= 500000;
+
+    # iris and rosa only relay announcements, so they are no place to fetch from.
+    "the preferred seeds store repositories, and the node connects to them" =
+      settings.preferredSeeds != [ ]
+      && lib.all (
+        seed: !(lib.hasSuffix ".radicle.network:8776" seed) && lib.elem seed settings.node.connect
+      ) settings.preferredSeeds;
+
+    # ssh looks its user up there, and the node exits when `ssh -V` fails.
+    "the node's chroot has /etc/passwd" =
+      lib.elem "/etc/passwd" services.radicle-node.serviceConfig.BindReadOnlyPaths;
 
     "Meilisearch's indexing memory and threads are bounded" =
       config.services.meilisearch.settings ? max_indexing_memory
