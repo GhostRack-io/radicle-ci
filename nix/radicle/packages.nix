@@ -30,6 +30,9 @@ in
           # Read at most 4 GB of signed refs history per fetch, and block a
           # repository that cannot be cloned within that.
           ./patches/heartwood-signed-refs-history-limit.patch
+          # Repositories whose founder never published `rad/root` can be stored
+          # and pulled again. In 1.11.0.
+          ./patches/heartwood-founder-identity-root.patch
         ];
       });
 
