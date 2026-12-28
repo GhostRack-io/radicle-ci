@@ -284,7 +284,7 @@ in
               };
             };
             connection = {
-              inbound = 1024;
+              inbound = 2048;
               outbound = 16;
             };
             fetchPackReceive = "500.0 MiB";
