@@ -31,6 +31,15 @@
     cargoHash = "sha256-o0s6za+IxeJQkwHKuMPJk+uDcMp7VRq+mMqpX3bcWVY=";
   };
 
+  # rad-job, which writes the runs started by hand to a commit's job. The broker
+  # writes the same jobs with this package's library: a broker update moves this
+  # to the version its Cargo.lock names.
+  radicle-job = {
+    version = "0.6.0";
+    hash = "sha256-RZDItJq42yewct1kYnDLpr6Oun0AmHK9jMoQDORHkWc=";
+    cargoHash = "sha256-kXgJEEvEAJTV9lok3f26WkEPHFHFopdqxSii49xwK+A=";
+  };
+
   radicle-artifact = {
     version = "0.23.3";
     # The seed nixpkgs names does not always answer.

@@ -44,7 +44,7 @@
       # The Radicle packages at pinned versions, with our patches.
       overlays.radicle = import ./nix/radicle/packages.nix;
 
-      # The node's units. radicle-node, radicle-ci-broker and
+      # The node's units. radicle-node, radicle-ci-broker, radicle-job and
       # radicle-artifact come from the caller's pkgs.
       nixosModules.ci-node = ./nix/ci-node.nix;
 

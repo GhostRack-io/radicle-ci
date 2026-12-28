@@ -2,8 +2,8 @@
 # brokers (one for free and one for paid repositories) with the GhostRack
 # adapter, and the source service.
 #
-# radicle-node, radicle-ci-broker and radicle-artifact come from the caller's
-# pkgs, so the caller decides their versions and patches.
+# radicle-node, radicle-ci-broker, radicle-job and radicle-artifact come from
+# the caller's pkgs, so the caller decides their versions and patches.
 #
 # The app writes everything secret or per node at runtime, over its pinned
 # link to the node:
@@ -143,6 +143,8 @@ in
       # rad, radicle-node and git-remote-rad
       pkgs.radicle-node
       pkgs.radicle-artifact
+      # rad-job
+      pkgs.radicle-job
       # cib and cibtool
       pkgs.radicle-ci-broker
       adapter

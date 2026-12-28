@@ -15,6 +15,7 @@ let
     "the Radicle packages are the pinned ones" =
       pkgs.radicle-node.version == pins.radicle-node.version
       && pkgs.radicle-ci-broker.version == pins.radicle-ci-broker.version
+      && pkgs.radicle-job.version == pins.radicle-job.version
       && pkgs.radicle-artifact.version == pins.radicle-artifact.version;
 
     "the units run the pinned packages" =
@@ -27,6 +28,7 @@ let
     "the node has its programs" = lib.all (name: lib.elem name installed) [
       "radicle-node"
       "radicle-artifact"
+      "radicle-job"
       "radicle-ci-broker"
       "ghostrack-ci-adapter"
       "git"

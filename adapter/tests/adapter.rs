@@ -9,6 +9,16 @@ use std::{
 
 const SUCCESS: &str = r#"{"response":"finished","result":"success"}"#;
 const FAILURE: &str = r#"{"response":"finished","result":"failure"}"#;
+const WAITING: &str = r#"{"response":"waiting"}"#;
+const REQUEST: &[u8] = b"{\"request\":\"trigger\",\"version\":1}\n";
+
+/// The shells the script runs under here: `sh`, and the others there are.
+fn shells() -> Vec<&'static str> {
+    ["sh", "dash", "bash"]
+        .into_iter()
+        .filter(|shell| Command::new(shell).args(["-c", ":"]).status().is_ok())
+        .collect()
+}
 
 fn script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("ghostrack-ci-adapter")
@@ -23,7 +33,11 @@ fn spool() -> tempfile::TempDir {
 }
 
 fn adapter(root: &Path, timeout: &str) -> Command {
-    let mut command = Command::new("sh");
+    adapter_under("sh", root, timeout)
+}
+
+fn adapter_under(shell: &str, root: &Path, timeout: &str) -> Command {
+    let mut command = Command::new(shell);
     command
         .arg(script())
         .env("GHOSTRACK_CI_SPOOL", root)
@@ -53,19 +67,20 @@ fn requested(root: &Path) -> String {
     panic!("the request is not spooled");
 }
 
-/// `triggered`, the spooled request, then the result's line, and exit 0;
-/// with no result in time, `failure`.
+/// The spooled request, then `triggered` and the result's line together, and
+/// exit 0; with no result in time, `failure`.
 #[test]
-fn the_adapter_answers_triggered_then_its_result_and_exits_0() {
+fn the_adapter_answers_triggered_with_its_result_and_exits_0() {
+    for shell in shells() {
+        answers_with_its_result(shell);
+    }
+}
+
+fn answers_with_its_result(shell: &str) {
     let root = spool();
     let run = |timeout: &str, answer: Option<&str>| {
-        let mut child = adapter(root.path(), timeout).spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"{\"request\":\"trigger\",\"version\":1}\n")
-            .unwrap();
+        let mut child = adapter_under(shell, root.path(), timeout).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(REQUEST).unwrap();
         let id = requested(root.path());
         assert_eq!(
             std::fs::read_to_string(root.path().join(format!("requests/{id}.json"))).unwrap(),
@@ -109,6 +124,82 @@ fn the_adapter_answers_triggered_then_its_result_and_exits_0() {
     assert_eq!(run("1", None), FAILURE);
 }
 
+/// It prints nothing while the run goes on: the broker would write a run
+/// that has started to the job on Radicle.
+#[test]
+fn the_adapter_says_nothing_before_the_result() {
+    use std::io::Read as _;
+
+    let root = spool();
+    let mut child = adapter(root.path(), "30").spawn().unwrap();
+    child.stdin.take().unwrap().write_all(REQUEST).unwrap();
+    let id = requested(root.path());
+    let mut stdout = child.stdout.take().unwrap();
+    let (first, read) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut byte = [0; 1];
+        stdout.read_exact(&mut byte).unwrap();
+        first.send(()).unwrap();
+        let mut rest = String::from(char::from(byte[0]));
+        stdout.read_to_string(&mut rest).unwrap();
+        rest
+    });
+    assert!(read.recv_timeout(Duration::from_millis(2500)).is_err());
+    std::fs::write(
+        root.path().join(format!("results/{id}.json")),
+        format!("{SUCCESS}\n"),
+    )
+    .unwrap();
+    let stdout = reader.join().unwrap();
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    assert_eq!(stdout.lines().last(), Some(SUCCESS));
+    assert!(child.wait().unwrap().success());
+}
+
+/// A patch that waits for a delegate says nothing at all, and leaves no file.
+#[test]
+fn the_adapter_says_nothing_for_a_waiting_patch() {
+    for shell in shells() {
+        let root = spool();
+        let mut child = adapter_under(shell, root.path(), "30").spawn().unwrap();
+        child.stdin.take().unwrap().write_all(REQUEST).unwrap();
+        let id = requested(root.path());
+        std::fs::write(
+            root.path().join(format!("results/{id}.json")),
+            format!("{WAITING}\n"),
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"", "{shell}");
+        for directory in ["requests", "results"] {
+            let left = std::fs::read_dir(root.path().join(directory)).unwrap();
+            assert_eq!(left.count(), 0, "{directory}");
+        }
+    }
+}
+
+/// A request that cannot be spooled is a failed run, at once.
+#[test]
+fn the_adapter_fails_a_request_it_cannot_spool() {
+    for shell in shells() {
+        let root = spool();
+        std::fs::remove_dir(root.path().join("requests")).unwrap();
+        let mut child = adapter_under(shell, root.path(), "30").spawn().unwrap();
+        child.stdin.take().unwrap().write_all(REQUEST).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        assert!(
+            lines[0].starts_with(r#"{"response":"triggered","#),
+            "{stdout}"
+        );
+        assert_eq!(lines[1], FAILURE);
+    }
+}
+
 /// The wait is the kernel clock's, not its sleeps': a sleep that runs three
 /// times longer than asked does not stretch it.
 #[test]
@@ -130,12 +221,7 @@ fn the_adapter_times_out_by_the_clock_not_by_its_sleeps() {
         )
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"{\"request\":\"trigger\",\"version\":1}\n")
-        .unwrap();
+    child.stdin.take().unwrap().write_all(REQUEST).unwrap();
     let output = child.wait_with_output().unwrap();
     let elapsed = started.elapsed();
     assert!(output.status.success());

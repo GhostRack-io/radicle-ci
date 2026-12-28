@@ -30,8 +30,8 @@ Radicle seed.
 ```
 
 It runs radicle-node, two CI brokers (`cib` for free and `cib-paid` for paid
-repositories) and the source service. radicle-node, radicle-ci-broker and
-radicle-artifact come from the configuration's own `pkgs`. nixpkgs marks
+repositories) and the source service. radicle-node, radicle-ci-broker,
+radicle-job and radicle-artifact come from the configuration's own `pkgs`. nixpkgs marks
 radicle-node insecure because traffic between nodes is neither encrypted nor
 authenticated, so a configuration permits it explicitly.
 

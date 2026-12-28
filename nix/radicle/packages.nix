@@ -116,6 +116,14 @@ in
     ];
   });
 
+  radicle-job = prev.radicle-job.overrideAttrs (old: {
+    inherit (pins.radicle-job) version cargoHash;
+    src = old.src.override {
+      tag = "releases/v${pins.radicle-job.version}";
+      inherit (pins.radicle-job) hash;
+    };
+  });
+
   radicle-artifact = prev.radicle-artifact.overrideAttrs (old: {
     inherit (pins.radicle-artifact) version cargoHash;
     src = old.src.override {

@@ -43,8 +43,10 @@ to configure triggers for the `ghostrack` adapter.
 The adapter implements the version 1 adapter contract used by the
 Radicle CI broker 0.32.1. The broker passes a single JSON trigger line
 on stdin. The adapter generates a run ID and writes the line (up to
-1 MiB) to `requests/<id>.json`. It emits a `triggered` response followed
-by a `finished` response, one JSON object per stdout line.
+1 MiB) to `requests/<id>.json`. Once it has the result it emits a
+`triggered` response followed by a `finished` response, one JSON object per
+stdout line. It prints nothing before that, so the broker writes a run to the
+commit's job on Radicle only when it ends.
 
 ```json
 {"response":"triggered","run_id":{"id":"<id>"},"info_url":"<run page>"}
@@ -64,12 +66,16 @@ files with an owner-only umask. The GhostRack CI app needs access to the
 same spool. It writes a single `finished` line to a temporary file in
 `results/`, then atomically renames it to `results/<id>.json`. For success,
 the first line must be exactly `{"response":"finished","result":"success"}`,
-with that field order and no added whitespace. Any other first line yields
+with that field order and no added whitespace. For a patch that waits for a
+delegate's approval it must be exactly `{"response":"waiting"}`: the adapter
+then prints nothing and exits 0, and the job on Radicle gets no run. The broker
+logs that the adapter gave no first message. Any other first line yields
 `failure`. The adapter removes the request and result files after reading
 the result.
 
-The adapter polls every 2 seconds and returns a `finished` response
-with `failure` if no result arrives within 14 hours and 30 minutes.
+The adapter polls every 2 seconds and returns both responses, with
+`failure`, if no result arrives within 14 hours and 30 minutes or the request
+could not be spooled.
 Set the broker's `max_run_time` above the adapter timeout so the final
 response can reach the broker.
 

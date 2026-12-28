@@ -1,6 +1,8 @@
 #!/bin/sh
 # GhostRack Radicle CI adapter: spools the broker's request for the GhostRack
-# CI app and answers with the app's result.
+# CI app and answers with the app's result. It says nothing before that, and
+# nothing at all for a patch that waits for a delegate: the broker adds a run
+# to the commit's job on Radicle only once an adapter names one.
 spool=${GHOSTRACK_CI_SPOOL:-/run/ghostrack-ci}
 timeout=${GHOSTRACK_CI_TIMEOUT:-52200}
 poll=${GHOSTRACK_CI_POLL:-2}
@@ -9,6 +11,7 @@ public_runs=${GHOSTRACK_CI_PUBLIC_RUNS:-https://ci.radicle.ghostrack.io/runs}
 account_runs=${GHOSTRACK_CI_ACCOUNT_RUNS:-https://ghostrack.io/apps/radicle_ci/runs}
 failure='{"response":"finished","result":"failure"}'
 success='{"response":"finished","result":"success"}'
+waiting='{"response":"waiting"}'
 umask 077
 id=$(cat /proc/sys/kernel/random/uuid) || id=
 request="$spool/requests/$id.json"
@@ -27,13 +30,16 @@ case $public in
     public) info_url="$public_runs/${id:-none}" ;;
     *) info_url="$account_runs/${id:-none}" ;;
 esac
-printf '{"response":"triggered","run_id":{"id":"%s"},"info_url":"%s"}
-' "${id:-none}" "$info_url"
+# Name the run and its result, in one go.
+finish() {
+    printf '{"response":"triggered","run_id":{"id":"%s"},"info_url":"%s"}
+%s
+' "${id:-none}" "$info_url" "$1"
+}
 if [ -z "$id" ] || ! printf '%s
 ' "$line" >"$request.tmp" || ! mv -f "$request.tmp" "$request"; then
     rm -f "$request.tmp"
-    printf '%s
-' "$failure"
+    finish "$failure"
     exit 0
 fi
 # Seconds since boot by the kernel's clock, read without a fork; 0 when
@@ -51,9 +57,10 @@ waited=0
 while [ "$waited" -lt "$timeout" ]; do
     if [ -f "$result" ]; then
         found=$(head -n 1 "$result")
-        if [ "$found" = "$success" ]; then
-            answer=$success
-        fi
+        case $found in
+            "$success") answer=$success ;;
+            "$waiting") answer= ;;
+        esac
         break
     fi
     sleep "$poll"
@@ -64,7 +71,8 @@ while [ "$waited" -lt "$timeout" ]; do
         waited=$((waited + poll))
     fi
 done
-printf '%s
-' "$answer"
+if [ -n "$answer" ]; then
+    finish "$answer"
+fi
 rm -f "$request" "$result"
 exit 0

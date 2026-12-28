@@ -13,9 +13,11 @@ macro_rules! program {
 /// adapters and the source service gives the programs it runs.
 pub const PATH: &str = "/run/current-system/sw/bin";
 
-/// Radicle's command line and the artifact tool.
+/// Radicle's command line, and the tools for its artifacts and its jobs.
 pub const RAD: &str = program!("rad");
 pub const RAD_ARTIFACT: &str = program!("rad-artifact");
+/// Nodes at an older revision of this configuration do not have it.
+pub const RAD_JOB: &str = program!("rad-job");
 /// The CI broker and its tool.
 pub const CIB: &str = program!("cib");
 pub const CIBTOOL: &str = program!("cibtool");
@@ -101,7 +103,17 @@ mod tests {
 
     #[test]
     fn the_files_hang_together() {
-        for program in [RAD, RAD_ARTIFACT, CIB, CIBTOOL, ADAPTER, GIT, BASH, SH] {
+        for program in [
+            RAD,
+            RAD_ARTIFACT,
+            RAD_JOB,
+            CIB,
+            CIBTOOL,
+            ADAPTER,
+            GIT,
+            BASH,
+            SH,
+        ] {
             assert!(program.starts_with(&format!("{PATH}/")), "{program}");
         }
         assert_eq!(RAD_HOME, format!("{HOME}/.radicle"));

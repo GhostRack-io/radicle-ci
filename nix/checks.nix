@@ -83,6 +83,7 @@ let
         pkgs.procps
         pkgs.jq
         pkgs.git
+        pkgs.radicle-job
       ]
       && lib.elem "ghostrack-ci-adapter" (map lib.getName config.environment.systemPackages);
 
