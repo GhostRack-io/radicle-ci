@@ -325,6 +325,10 @@ in
         # The node runs `ssh -V` when it starts and exits if that fails. ssh
         # looks its user up first, and the chroot has no /etc/passwd of its own.
         BindReadOnlyPaths = [ "/etc/passwd" ];
+        # The node asks the kernel for a route before it picks an address to
+        # dial. Unable to ask, it takes every address for reachable, and an
+        # IPv6 one on a host without IPv6 is then dialled again without pause.
+        RestrictAddressFamilies = [ "AF_NETLINK" ];
         # Run as the node's user, which owns the state directory.
         ExecStartPre = [
           "${pkgs.coreutils}/bin/mkdir -p ${home}/node"

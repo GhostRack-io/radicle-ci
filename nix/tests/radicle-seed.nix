@@ -56,6 +56,9 @@ let
     # ssh looks its user up there, and the node exits when `ssh -V` fails.
     "the node's chroot has /etc/passwd" =
       lib.elem "/etc/passwd" services.radicle-node.serviceConfig.BindReadOnlyPaths;
+    "the node can ask the kernel for a route" =
+      lib.elem "AF_NETLINK" services.radicle-node.serviceConfig.RestrictAddressFamilies
+      && lib.elem "AF_INET" services.radicle-node.serviceConfig.RestrictAddressFamilies;
 
     "Meilisearch's indexing memory and threads are bounded" =
       config.services.meilisearch.settings ? max_indexing_memory
