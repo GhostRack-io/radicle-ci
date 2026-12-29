@@ -114,6 +114,9 @@ in
       # Wait for events instead of spinning while every queued one is for a
       # repository with a run in progress.
       ./patches/radicle-ci-broker-wait-when-blocked.patch
+      # Write a run's result to the job it was added to, not to another
+      # node's job for the same commit, and give a tag's run its commit's job.
+      ./patches/radicle-ci-broker-own-job.patch
     ];
   });
 

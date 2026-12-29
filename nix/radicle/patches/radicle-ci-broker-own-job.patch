@@ -1,0 +1,253 @@
+Subject: [PATCH] Finish a run in the job it was added to
+
+A commit can have several job COBs: nodes that run CI for it at the same
+time each create one before they have seen the others'. A run was added
+to the job the broker had looked up when it started, but finished in the
+first job found for the commit when it ended. If that was another node's
+job, the result was ignored and the run showed as running for good.
+
+The broker now finishes a run in the job it was added to. When job COBs
+are not updated (update_job_cobs: false), it no longer tries to.
+
+A run for an annotated tag got no job at all, since the event carries the
+tag's object ID and a job needs a commit. The job is now looked up and
+created for the commit the tag points to. A failure to create a job is
+logged.
+
+--- a/src/adapter.rs
++++ b/src/adapter.rs
+@@ -327,9 +327,18 @@
+                     let repo_id = run.repo_id();
+                     let oid = run.whence().oid();
+                     let run_id = run.broker_run_id().clone();
+-                    match &result {
+-                        RunResult::Success => succeeded(repo_id, oid, run_id),
+-                        RunResult::Failure => failed(repo_id, oid, run_id),
++                    // The job the run was added to. None if job COBs are not
++                    // updated, or if there is no job.
++                    let job_id = known_job_cobs
++                        .lock()
++                        .ok()
++                        .and_then(|mut known| known.create_job(repo_id, oid));
++                    match (&result, job_id) {
++                        (RunResult::Success, Some(job_id)) => {
++                            succeeded(repo_id, oid, job_id, run_id)
++                        }
++                        (RunResult::Failure, Some(job_id)) => failed(repo_id, oid, job_id, run_id),
++                        (RunResult::Success | RunResult::Failure, None) => (),
+                         _ => panic!("cannot handle {result:?}"),
+                     };
+                 }
+--- a/src/cob.rs
++++ b/src/cob.rs
+@@ -93,17 +93,28 @@
+     pub fn create_job(&mut self, repo_id: RepoId, oid: Oid) -> Option<JobId> {
+         let key = (repo_id, oid);
+         if let Some(job_id) = self.known.get(&key) {
+-            Some(*job_id)
+-        } else if let Ok(job_id) = self.fallible_create_job(repo_id, oid) {
+-            self.known.insert(key, job_id);
+-            Some(job_id)
+-        } else {
+-            None
++            return Some(*job_id);
++        }
++        match self.fallible_create_job(repo_id, oid) {
++            Ok(job_id) => {
++                self.known.insert(key, job_id);
++                Some(job_id)
++            }
++            Err(err) => {
++                logger::job_failure(
++                    "failed to find or create a job cob for git object",
++                    &repo_id,
++                    &oid,
++                    Some(&err),
++                );
++                None
++            }
+         }
+     }
+ 
+     fn fallible_create_job(&self, repo_id: RepoId, oid: Oid) -> Result<JobId, JobError> {
+         let repo = repository(&self.profile, repo_id)?;
++        let oid = commit_of(&repo, oid)?;
+         let signer = self.profile.signer().map_err(JobError::signer)?;
+ 
+         let mut jobs = jobs(&repo, &signer)?;
+@@ -114,15 +125,7 @@
+                 logger::job_create(&repo_id, &oid, job.id());
+                 Ok(*job.id())
+             }
+-            Err(err) => {
+-                logger::job_failure(
+-                    "failed to find job cob for git object",
+-                    &repo_id,
+-                    &oid,
+-                    Some(&err),
+-                );
+-                Err(err)
+-            }
++            Err(err) => Err(err),
+             Ok(job_id) => {
+                 logger::job_reuse(&repo_id, &oid, &job_id);
+                 Ok(job_id)
+@@ -177,9 +180,9 @@
+     }
+ }
+ 
+-/// Mark a run as having finished successfully.
+-pub fn succeeded(repo_id: RepoId, oid: Oid, run_id: RunId) {
+-    if let Err(err) = finish(repo_id, oid, run_id, Reason::Succeeded) {
++/// Mark a run as having finished successfully, in the job it was added to.
++pub fn succeeded(repo_id: RepoId, oid: Oid, job_id: JobId, run_id: RunId) {
++    if let Err(err) = finish(repo_id, job_id, run_id, Reason::Succeeded) {
+         logger::job_failure(
+             "failed to mark a run as succeeded",
+             &repo_id,
+@@ -189,30 +192,43 @@
+     }
+ }
+ 
+-/// Mark a run as having finished in failure.
+-pub fn failed(repo_id: RepoId, oid: Oid, run_id: RunId) {
+-    if let Err(err) = finish(repo_id, oid, run_id, Reason::Failed) {
++/// Mark a run as having finished in failure, in the job it was added to.
++pub fn failed(repo_id: RepoId, oid: Oid, job_id: JobId, run_id: RunId) {
++    if let Err(err) = finish(repo_id, job_id, run_id, Reason::Failed) {
+         logger::job_failure("failed to mark a run as failed", &repo_id, &oid, Some(&err));
+     }
+ }
+ 
+-fn finish(repo_id: RepoId, oid: Oid, run_id: RunId, reason: Reason) -> Result<(), JobError> {
++fn finish(repo_id: RepoId, job_id: JobId, run_id: RunId, reason: Reason) -> Result<(), JobError> {
+     let uuid = Uuid::from_str(run_id.as_str()).map_err(JobError::uuid)?;
+ 
+     let profile = profile()?;
+     let repo = repository(&profile, repo_id)?;
+     let signer = profile.signer().map_err(JobError::signer)?;
+ 
+-    let mut jobs = jobs(&repo, &signer)?;
+-    let job_id = job_for_commit(&jobs, oid)?;
+-    let mut job = jobs.get_mut(&job_id).map_err(JobError::get_jobs_mut)?;
+-    job.finish(uuid, reason).map_err(JobError::finish)?;
++    finish_run(&repo, &signer, job_id, uuid, reason)?;
+     announce(&profile, repo_id, true)?;
+ 
+     logger::job_run_finished(job_id, uuid, reason);
+     Ok(())
+ }
+ 
++/// Finish a run in the given job. A commit can have several jobs, since
++/// every node may create one before it has seen the others' ones, and a job
++/// ignores the result of a run it doesn't have.
++fn finish_run(
++    repo: &Repository,
++    signer: &BoxedDevice,
++    job_id: JobId,
++    uuid: Uuid,
++    reason: Reason,
++) -> Result<(), JobError> {
++    let mut jobs = jobs(repo, signer)?;
++    let mut job = jobs.get_mut(&job_id).map_err(JobError::get_jobs_mut)?;
++    job.finish(uuid, reason).map_err(JobError::finish)?;
++    Ok(())
++}
++
+ fn profile() -> Result<Profile, JobError> {
+     Profile::load().map_err(JobError::profile)
+ }
+@@ -231,6 +247,17 @@
+     Jobs::open(repo, access::WriteAs::new(signer)).map_err(JobError::jobs)
+ }
+ 
++/// The commit a Git object stands for: an annotated tag's target, or the
++/// commit itself. Jobs are for commits only.
++fn commit_of(repo: &Repository, oid: Oid) -> Result<Oid, JobError> {
++    let commit = repo
++        .backend
++        .find_object(oid.into(), None)
++        .and_then(|object| object.peel_to_commit())
++        .map_err(JobError::find_commit)?;
++    Ok(Oid::from(commit.id()))
++}
++
+ fn job_for_commit<'a>(
+     jobs: &Jobs<'a, Repository, access::WriteAs<'a, BoxedDevice>>,
+     wanted: Oid,
+@@ -320,6 +347,9 @@
+     #[error("failed to construct a UUID from a run id")]
+     Uuid(#[source] Box<dyn std::error::Error + Send + 'static>),
+ 
++    #[error("failed to find the commit of a Git object")]
++    FindCommit(#[source] Box<dyn std::error::Error + Send + 'static>),
++
+     #[error("failed to find job COB for oid {0}")]
+     NoJob(Oid),
+ 
+@@ -369,6 +399,10 @@
+         Self::Finish(Box::new(err))
+     }
+ 
++    fn find_commit(err: radicle::git::raw::Error) -> Self {
++        Self::FindCommit(Box::new(err))
++    }
++
+     fn create_job(err: radicle::cob::store::Error) -> Self {
+         Self::CreateJob(Box::new(err))
+     }
+@@ -389,3 +423,54 @@
+         Self::Announce(Box::new(err))
+     }
+ }
++
++#[cfg(test)]
++mod test {
++    use super::*;
++    use crate::test::{MockNode, TestResult};
++    use radicle::storage::ReadRepository;
++
++    #[test]
++    fn finishes_a_run_in_its_own_job() -> TestResult<()> {
++        let mock_node = MockNode::new()?;
++        let project = mock_node.node().project();
++        let repo = &project.repo;
++        let signer = mock_node.node().signer.clone().boxed();
++        let (_, oid) = repo.head()?;
++
++        // Two jobs for one commit. Creating them in the same second would
++        // give them the same ID.
++        let first = *jobs(repo, &signer)?.create(oid)?.id();
++        std::thread::sleep(Duration::from_millis(1100));
++        let second = *jobs(repo, &signer)?.create(oid)?.id();
++        assert_ne!(first.to_string(), second.to_string());
++
++        for (number, job_id) in [(1, first), (2, second)] {
++            let uuid = Uuid::from_u128(number);
++            let url = Url::parse("https://ci.example.com/run")?;
++            jobs(repo, &signer)?.get_mut(&job_id)?.run(uuid, url)?;
++
++            finish_run(repo, &signer, job_id, uuid, Reason::Failed)?;
++
++            let job = jobs(repo, &signer)?.get(&job_id)?.ok_or("no job")?;
++            let runs = job.runs_of(signer.node_id()).ok_or("no runs")?;
++            let run = runs.get(&uuid).ok_or("no run")?;
++            assert!(run.failed());
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn a_tag_stands_for_its_commit() -> TestResult<()> {
++        let mock_node = MockNode::new()?;
++        let project = mock_node.node().project();
++        let repo = &project.repo;
++        let (_, commit) = repo.head()?;
++        let tag = radicle::test::fixtures::tag("v1", "Version 1", commit.into(), &repo.backend);
++
++        assert_ne!(tag, commit);
++        assert_eq!(commit_of(repo, tag)?, commit);
++        assert_eq!(commit_of(repo, commit)?, commit);
++        Ok(())
++    }
++}
