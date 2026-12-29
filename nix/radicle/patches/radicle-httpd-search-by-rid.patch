@@ -1,0 +1,89 @@
+diff --git a/explorer/crates/radicle-httpd/src/api/v1/repos.rs b/explorer/crates/radicle-httpd/src/api/v1/repos.rs
+--- a/explorer/crates/radicle-httpd/src/api/v1/repos.rs
++++ b/explorer/crates/radicle-httpd/src/api/v1/repos.rs
+@@ -246,6 +246,7 @@
+ mod listing {
+     use axum::response::IntoResponse;
+     use axum::Json;
++    use radicle::identity::RepoId;
+     use radicle::node::routing::Store as _;
+     use radicle::node::AliasStore;
+     use radicle_search::query::{SearchClient, SortField};
+@@ -295,6 +296,15 @@
+         page: usize,
+         per_page: usize,
+     ) -> Result<axum::response::Response, Error> {
++        // RepoId accepts both rad:z… and z…. Keep the case of the base58 ID
++        // and look up just that repository, even when the index is offline.
++        if let Ok(rid) = RepoId::from_urn(q.trim()) {
++            if page != 0 || per_page == 0 {
++                return Ok(Json(Vec::<SearchResult>::new()).into_response());
++            }
++            let ctx = ctx.clone();
++            return api::blocking(move || search_results(&ctx, [rid])).await;
++        }
+         if let Some(client) = ctx.search() {
+             match search_by_query(ctx, client, q, page, per_page).await {
+                 Ok(response) => return Ok(response),
+@@ -317,6 +327,15 @@
+         per_page: usize,
+     ) -> anyhow::Result<axum::response::Response> {
+         let rids = client.search_by_query(q, page * per_page, per_page).await?;
++        Ok(search_results(ctx, rids)?)
++    }
++
++    /// Both exact and indexed hits must pass the same public listing check.
++    #[allow(clippy::result_large_err)]
++    fn search_results(
++        ctx: &Context,
++        rids: impl IntoIterator<Item = RepoId>,
++    ) -> Result<axum::response::Response, Error> {
+         let aliases = ctx.profile.aliases();
+         let db = ctx.profile.database()?;
+         let found_repos: Vec<SearchResult> = rids
+@@ -398,7 +417,7 @@
+     Ok::<_, Error>(Json(infos))
+ }
+
+-/// Search repositories by name.
++/// Search repositories by name or exact repository ID, with or without `rad:`.
+ /// `GET /repos/search?q=<query>`
+ async fn repo_search_handler(
+     State(ctx): State<Context>,
+@@ -2244,6 +2263,36 @@
+               },
+             ])
+         );
++    }
++
++    #[tokio::test]
++    async fn test_search_repos_by_id() {
++        let tmp = tempfile::tempdir().unwrap();
++        let app = super::router(seed(tmp.path()));
++        let by_name = get(&app, "/repos/search?q=hello&perPage=1")
++            .await
++            .json()
++            .await;
++        assert_eq!(by_name[0]["rid"], RID);
++
++        let bare = RID.strip_prefix("rad:").unwrap();
++        for query in [RID, bare, &format!("%20rad%3A{bare}%20")] {
++            let response = get(&app, format!("/repos/search?q={query}")).await;
++            assert_eq!(response.status(), StatusCode::OK);
++            assert_eq!(response.json().await, by_name);
++        }
++
++        for query in [
++            RID_PRIVATE.to_owned(),
++            RID_PRIVATE.strip_prefix("rad:").unwrap().to_owned(),
++            RID_NOT_IN_STORAGE.to_owned(),
++            format!("{RID}&page=1"),
++            format!("{RID}&perPage=0"),
++        ] {
++            let response = get(&app, format!("/repos/search?q={query}")).await;
++            assert_eq!(response.status(), StatusCode::OK);
++            assert_eq!(response.json().await, json!([]));
++        }
+     }
+
+     #[tokio::test]

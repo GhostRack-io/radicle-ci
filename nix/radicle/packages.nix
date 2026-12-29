@@ -63,6 +63,7 @@ in
     # The source root is explorer/, the patch paths start above it.
     patches = (old.patches or [ ]) ++ [
       ./patches/radicle-httpd-sort-by-id.patch
+      ./patches/radicle-httpd-search-by-rid.patch
     ];
     patchFlags = [ "-p2" ];
   });
