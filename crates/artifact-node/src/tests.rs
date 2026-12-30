@@ -7210,14 +7210,17 @@ fn log_lines() -> (Lines, tracing::subscriber::DefaultGuard) {
 
 #[test]
 fn captures_an_event_first_reached_without_a_subscriber() {
+    const EVENT: &str = "event first reached off the capturing thread";
+
     fn report() {
-        tracing::info!("event reached before capture");
+        tracing::info!("{EVENT}");
     }
 
-    std::thread::spawn(report).join().unwrap();
     let (lines, _logs) = log_lines();
+    // Register the fresh callsite after the capture's cache rebuild.
+    std::thread::spawn(report).join().unwrap();
     report();
-    assert!(lines.text().contains("event reached before capture"));
+    assert_eq!(lines.text().matches(EVENT).count(), 1);
 }
 
 /// Stop the node's tasks with the node's own times, and require that they
