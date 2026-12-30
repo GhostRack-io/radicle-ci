@@ -7185,8 +7185,6 @@ const PROMPT: Duration = Duration::from_secs(10);
 
 /// The node's log lines from here on, on this test's thread.
 fn log_lines() -> (Lines, tracing::subscriber::DefaultGuard) {
-    let lines = Lines::default();
-    let written = lines.clone();
     // A single dispatcher may cache the interest of a different test's
     // thread. Keep two inert dispatchers active and repair old callsites
     // whenever a capture begins, including sites reached at first setup.
@@ -7197,6 +7195,8 @@ fn log_lines() -> (Lines, tracing::subscriber::DefaultGuard) {
             })
         });
     std::sync::LazyLock::force(&KEEP_ALIVE);
+    let lines = Lines::default();
+    let written = lines.clone();
     let guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_ansi(false)
