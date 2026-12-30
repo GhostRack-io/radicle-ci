@@ -16,24 +16,7 @@ in
 {
   imports = [ ./node.nix ];
 
-  options.services.ghostrack-radicle-seed-node = {
-    enable = lib.mkEnableOption "public Radicle seeding and relay";
-    inboundConnections = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 128;
-      description = "Maximum number of inbound peer connections.";
-    };
-    workers = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 8;
-      description = "Number of node worker threads.";
-    };
-    fetchConcurrency = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 2;
-      description = "Maximum number of concurrent fetches.";
-    };
-  };
+  options.services.ghostrack-radicle-seed-node.enable = lib.mkEnableOption "public Radicle seeding and relay";
 
   config = lib.mkIf cfg.enable {
     services.ghostrack-radicle-node.enable = true;
@@ -54,7 +37,7 @@ in
           gossipMaxAge = 1209600;
           # Seconds between relays of one node's inventory (up to 65 KB per peer).
           inventoryRelayInterval = 300;
-          inherit (cfg) fetchConcurrency;
+          fetchConcurrency = lib.mkDefault 2;
           maxOpenFiles = 65536;
           rate = {
             inbound = {
@@ -67,13 +50,13 @@ in
             };
           };
           connection = {
-            inbound = cfg.inboundConnections;
+            inbound = lib.mkDefault 128;
             outbound = 16;
           };
           fetchPackReceive = "500.0 MiB";
           fetchTimeout = 300;
         };
-        inherit (cfg) workers;
+        workers = lib.mkDefault 8;
         seedingPolicy = {
           default = "allow";
           scope = "all";

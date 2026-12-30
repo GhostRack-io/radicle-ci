@@ -206,12 +206,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    services.ghostrack-radicle-seed-node = {
-      enable = true;
-      inboundConnections = 2048;
-      workers = 16;
-      fetchConcurrency = 4;
-    };
+    services.ghostrack-radicle-seed-node.enable = true;
     services.ghostrack-radicle-node-db = {
       enable = true;
       runtimeDirectory = nodeRuntime;
@@ -242,6 +237,11 @@ in
         node = {
           alias = "ghostrack";
           inherit (cfg) externalAddresses;
+          limits = {
+            connection.inbound = 2048;
+            fetchConcurrency = 4;
+          };
+          workers = 16;
         };
         web = {
           description = "Public Radicle seed by GhostRack. Seeds every repository on the network.";

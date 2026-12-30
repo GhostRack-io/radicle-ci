@@ -17,6 +17,7 @@ in
       enable = true;
       node.listenAddress = "0.0.0.0";
       settings.node = {
+        limits.maxOpenFiles = lib.mkDefault 8192;
         network = "main";
         peers.type = "dynamic";
       };

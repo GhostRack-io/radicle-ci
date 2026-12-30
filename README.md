@@ -15,7 +15,7 @@ Radicle seed.
 | `adapter/` (`ghostrack-ci-adapter`) | The adapter the Radicle CI broker runs for each event. See its [README](adapter/README.md) |
 | `nix/ci-node.nix` | The NixOS module `nixosModules.ci-node` |
 | `nix/artifact-node.nix` | The NixOS module `nixosModules.artifact-node` |
-| `nix/radicle/` | The Radicle packages at pinned versions with our patches (`overlays.radicle`), and the NixOS module `nixosModules.radicle-seed` |
+| `nix/radicle/` | Patched Radicle packages (`overlays.radicle`) and NixOS modules for a node (`radicle-node`), a full seed (`radicle-seed-node`), or a full seed with its website (`radicle-seed`) |
 | `nix/machines/` | The configurations of GhostRack's own machines |
 | `tools/radiroh-probe` | Fetches from an artifact node with upstream's iroh, for an interop test. Its own crate, outside the workspace |
 | `vendor/` | A libp2p crate with one version requirement lifted. See its [note](vendor/libp2p-swarm-0.48.0/GHOSTRACK.md) |
