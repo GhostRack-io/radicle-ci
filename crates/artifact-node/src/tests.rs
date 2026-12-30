@@ -7208,6 +7208,18 @@ fn log_lines() -> (Lines, tracing::subscriber::DefaultGuard) {
     (lines, guard)
 }
 
+#[test]
+fn captures_an_event_first_reached_without_a_subscriber() {
+    fn report() {
+        tracing::info!("event reached before capture");
+    }
+
+    std::thread::spawn(report).join().unwrap();
+    let (lines, _logs) = log_lines();
+    report();
+    assert!(lines.text().contains("event reached before capture"));
+}
+
 /// Stop the node's tasks with the node's own times, and require that they
 /// all ended by themselves at once.
 async fn stops_promptly(node: &TestNode) {
