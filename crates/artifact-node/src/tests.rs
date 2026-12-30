@@ -3008,15 +3008,7 @@ async fn a_connection_idle_for_the_proxys_reuse_takes_another_request() {
 /// the blob store's errors are not.
 #[test]
 fn the_log_filter_keeps_peer_addresses_out() {
-    let lines = Lines::default();
-    let written = lines.clone();
-    let _logs = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_env_filter(tracing_subscriber::EnvFilter::new(super::LOG_FILTER))
-            .with_writer(move || written.clone())
-            .finish(),
-    );
+    let (lines, _logs) = log_lines();
     macro_rules! logs {
         ($($target:literal),*) => {$(
             tracing::error!(target: $target, "peer of {}", $target);
@@ -6844,15 +6836,7 @@ impl std::io::Write for Lines {
 
 #[tokio::test]
 async fn a_corrupt_index_row_is_an_error_and_its_block_is_not_sent() {
-    let lines = Lines::default();
-    let written = lines.clone();
-    let _logs = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_env_filter(tracing_subscriber::EnvFilter::new(super::LOG_FILTER))
-            .with_writer(move || written.clone())
-            .finish(),
-    );
+    let (lines, _logs) = log_lines();
     let api = Arc::new(FakeApi::default());
     grant_key(&api);
     let a = node(ipfs_node(&api, "a")).await;
@@ -7203,6 +7187,16 @@ const PROMPT: Duration = Duration::from_secs(10);
 fn log_lines() -> (Lines, tracing::subscriber::DefaultGuard) {
     let lines = Lines::default();
     let written = lines.clone();
+    // A single dispatcher may cache the interest of a different test's
+    // thread. Keep two inert dispatchers active and repair old callsites
+    // whenever a capture begins, including sites reached at first setup.
+    static KEEP_ALIVE: std::sync::LazyLock<[tracing::Dispatch; 2]> =
+        std::sync::LazyLock::new(|| {
+            std::array::from_fn(|_| {
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+            })
+        });
+    std::sync::LazyLock::force(&KEEP_ALIVE);
     let guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_ansi(false)
@@ -7210,6 +7204,7 @@ fn log_lines() -> (Lines, tracing::subscriber::DefaultGuard) {
             .with_writer(move || written.clone())
             .finish(),
     );
+    tracing::callsite::rebuild_interest_cache();
     (lines, guard)
 }
 
