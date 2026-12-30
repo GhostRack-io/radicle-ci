@@ -16,7 +16,6 @@
 }:
 let
   cfg = config.services.ghostrack-radicle-seed;
-  pins = import ./pins.nix;
 
   home = "/var/lib/radicle";
   secrets = "/var/lib/radicle-secrets";
@@ -56,16 +55,6 @@ let
       install -m 0644 ${./explorer/robots.txt} $out/robots.txt
     '';
   });
-
-  seeds = [
-    "z6MkmMcXpKKc9GvEsoJnxJVrUJXmQ6mjfFk4MvTZoNuvGyqB@seed1.oak.radicle.garden:8776"
-    "z6MkrH73xTTzF5MMKrYWyu6rbSs7U6fF5TZKQWmvSab5PHkZ@seed2.oak.radicle.garden:8776"
-  ];
-  # They have seeded nothing since 2026-12-22, but still relay announcements.
-  relays = [
-    "z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@iris.radicle.network:8776"
-    "z6Mkmqogy2qEM2ummccUthFEaaHvyYmYBYh3dbe9W4ebScxo@rosa.radicle.network:8776"
-  ];
 
   backfillScript = pkgs.writeShellApplication {
     name = "radicle-backfill";
@@ -190,7 +179,10 @@ let
     };
 in
 {
-  imports = [ ../radicle-node-db.nix ];
+  imports = [
+    ./seed-node.nix
+    ../radicle-node-db.nix
+  ];
 
   options.services.ghostrack-radicle-seed = {
     enable = lib.mkEnableOption "the GhostRack Radicle seed";
@@ -214,17 +206,17 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    nixpkgs.overlays = [ (import ./packages.nix) ];
+    services.ghostrack-radicle-seed-node = {
+      enable = true;
+      inboundConnections = 2048;
+      workers = 16;
+      fetchConcurrency = 4;
+    };
     services.ghostrack-radicle-node-db = {
       enable = true;
       runtimeDirectory = nodeRuntime;
       nodeDirectory = "${home}/node";
     };
-    # nixpkgs marks radicle-node insecure for private repositories, whose
-    # traffic between nodes is neither encrypted nor authenticated. This seed
-    # serves public repositories only.
-    nixpkgs.config.permittedInsecurePackages = [ "radicle-node-${pins.radicle-node.version}" ];
-
     environment.systemPackages = [
       node
       pkgs.rsync
@@ -241,60 +233,15 @@ in
     ];
 
     services.radicle = {
-      enable = true;
       inherit (cfg) publicKey;
       privateKey = radicleKey;
-      node = {
-        listenAddress = "0.0.0.0";
-        inherit (cfg) listenPort;
-      };
+      node.listenPort = cfg.listenPort;
       settings = {
         publicExplorer = "https://${cfg.hostName}/nodes/$host/$rid$path";
-        preferredSeeds = seeds;
         cli.hints = false;
         node = {
           alias = "ghostrack";
-          peers.type = "dynamic";
-          connect = seeds ++ relays;
           inherit (cfg) externalAddresses;
-          network = "main";
-          log = "INFO";
-          relay = "always";
-          limits = {
-            # Rows, one per repository and node that has it. The node deletes
-            # the oldest rows beyond this, however new they are: a maximum below
-            # the current number makes it forget who has what. That was 219,000 on
-            # 2026-12-27, growing by 17,000 a day. Rows older than routingMaxAge go
-            # only above the maximum.
-            routingMaxSize = 500000;
-            routingMaxAge = 604800;
-            gossipMaxAge = 1209600;
-            # Seconds between relays of one node's inventory (up to 65 KB per peer).
-            inventoryRelayInterval = 300;
-            fetchConcurrency = 4;
-            maxOpenFiles = 65536;
-            rate = {
-              inbound = {
-                fillRate = 5.0;
-                capacity = 1024;
-              };
-              outbound = {
-                fillRate = 10.0;
-                capacity = 2048;
-              };
-            };
-            connection = {
-              inbound = 2048;
-              outbound = 16;
-            };
-            fetchPackReceive = "500.0 MiB";
-            fetchTimeout = 300;
-          };
-          workers = 16;
-          seedingPolicy = {
-            default = "allow";
-            scope = "all";
-          };
         };
         web = {
           description = "Public Radicle seed by GhostRack. Seeds every repository on the network.";
@@ -306,29 +253,7 @@ in
 
     systemd.services.radicle-node = {
       unitConfig.ConditionPathExists = radicleKey;
-      environment = {
-        RUST_LOG = "info";
-        RUST_BACKTRACE = "1";
-        # Bursts, such as all peers reconnecting, fill gigabytes, and glibc
-        # keeps the freed memory in per-thread arenas. Return it instead.
-        MALLOC_ARENA_MAX = "2";
-        MALLOC_MMAP_THRESHOLD_ = "131072";
-        MALLOC_TRIM_THRESHOLD_ = "131072";
-      };
       serviceConfig = {
-        Restart = "always";
-        RestartSec = lib.mkForce "3";
-        # The seccomp filter forbids setrlimit, so the limit is set here.
-        LimitNOFILE = 65536;
-        RuntimeDirectory = [ "radicle-node" ];
-        RuntimeDirectoryPreserve = "yes";
-        # The node runs `ssh -V` when it starts and exits if that fails. ssh
-        # looks its user up first, and the chroot has no /etc/passwd of its own.
-        BindReadOnlyPaths = [ "/etc/passwd" ];
-        # The node asks the kernel for a route before it picks an address to
-        # dial. Unable to ask, it takes every address for reachable, and an
-        # IPv6 one on a host without IPv6 is then dialled again without pause.
-        RestrictAddressFamilies = [ "AF_NETLINK" ];
         # Run as the node's user, which owns the state directory.
         ExecStartPre = [
           "${pkgs.coreutils}/bin/mkdir -p ${home}/node"

@@ -51,6 +51,10 @@
       # A Radicle Artifact node's unit.
       nixosModules.artifact-node = ./nix/artifact-node.nix;
 
+      # Radicle nodes for public repositories, with selective or full seeding.
+      nixosModules.radicle-node = ./nix/radicle/node.nix;
+      nixosModules.radicle-seed-node = ./nix/radicle/seed-node.nix;
+
       # A public Radicle seed with its website and search.
       nixosModules.radicle-seed = ./nix/radicle/seed.nix;
 
