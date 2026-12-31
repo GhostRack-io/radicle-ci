@@ -553,7 +553,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
                          {
                              warn!(target: "service", "Failed to set relay flag for message: {e}");
                              return Ok(());
-@@ -2619,6 +2642,7 @@
+@@ -2623,6 +2646,7 @@
      }
  
      /// Announce our inventory to all connected peers, unless it was already announced.
@@ -561,7 +561,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
      fn announce_inventory(&mut self) {
          let timestamp = self.inventory.timestamp.to_local_time();
  
-@@ -2626,6 +2650,12 @@
+@@ -2630,6 +2654,12 @@
              debug!(target: "service", "Skipping redundant inventory announcement (t={})", self.inventory.timestamp);
              return;
          }
@@ -574,7 +574,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
          let msg = AnnouncementMessage::from(self.inventory.clone());
  
          self.outbox.announce(
-@@ -2634,6 +2664,8 @@
+@@ -2638,6 +2668,8 @@
              self.db.gossip_mut(),
          );
          self.last_inventory = timestamp;

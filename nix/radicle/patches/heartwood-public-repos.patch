@@ -17,7 +17,8 @@ Private repositories are read each time, as before. The documents read
 when the node starts fill the map, so the first subscribe is fast too.
 
 Relaying an announcement opened the repository once for every connected
-peer, and uses the same answer now.
+peer. It uses the same answer now, and reads the document of a private or
+unreadable repository once per announcement.
 
 diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 --- a/crates/radicle-node/src/tests.rs
@@ -135,7 +136,7 @@ diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 diff -ruN a/crates/radicle-protocol/src/service/visibility.rs b/crates/radicle-protocol/src/service/visibility.rs
 --- /dev/null
 +++ b/crates/radicle-protocol/src/service/visibility.rs
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,112 @@
 +//! Remembers which repositories are public.
 +//!
 +//! Whether a refs announcement may be sent to a peer depends on the
@@ -148,7 +149,7 @@ diff -ruN a/crates/radicle-protocol/src/service/visibility.rs b/crates/radicle-p
 +use std::time::{Duration, SystemTime};
 +use std::{fs, io};
 +
-+use radicle::identity::RepoId;
++use radicle::identity::{Doc, RepoId};
 +use radicle::node::NodeId;
 +use radicle::storage::ReadStorage;
 +use radicle::storage::git::CANONICAL_IDENTITY;
@@ -192,6 +193,25 @@ diff -ruN a/crates/radicle-protocol/src/service/visibility.rs b/crates/radicle-p
 +    }
 +}
 +
++/// Who may see a repository, by its document when it was looked up.
++pub(super) enum Audience {
++    Everyone,
++    /// Those the document of a private repository names.
++    Named(Box<Doc>),
++    /// We do not have the repository, or can not read it.
++    Nobody,
++}
++
++impl Audience {
++    pub(super) fn includes(&self, nid: &NodeId) -> bool {
++        match self {
++            Self::Everyone => true,
++            Self::Named(doc) => doc.is_visible_to(&(*nid).into()),
++            Self::Nobody => false,
++        }
++    }
++}
++
 +/// The repositories in storage known to be public. Private ones are not
 +/// remembered: their document is read each time.
 +#[derive(Debug, Default)]
@@ -209,28 +229,24 @@ diff -ruN a/crates/radicle-protocol/src/service/visibility.rs b/crates/radicle-p
 +        }
 +    }
 +
-+    /// Whether `rid` is visible to `nid`. If we do not have the repository, we
-+    /// can not know whether it should be visible, so the answer is `false`.
-+    pub(super) fn is_visible_to<S: ReadStorage>(
-+        &mut self,
-+        storage: &S,
-+        rid: RepoId,
-+        nid: &NodeId,
-+    ) -> bool {
++    /// Who may see `rid`. If we do not have the repository, we can not know
++    /// whether it should be visible, so the answer is nobody.
++    pub(super) fn audience<S: ReadStorage>(&mut self, storage: &S, rid: RepoId) -> Audience {
 +        if let Some(known) = self.repos.get(&rid) {
 +            if Stamp::of(&storage.path_of(&rid)) == Some(*known) {
-+                return true;
++                return Audience::Everyone;
 +            }
 +            self.repos.remove(&rid);
 +        }
 +        let read_at = SystemTime::now();
 +        let Ok(Some(doc)) = storage.get(rid) else {
-+            return false;
++            return Audience::Nobody;
 +        };
 +        if doc.is_public() {
 +            self.insert(storage, rid, read_at);
++            return Audience::Everyone;
 +        }
-+        doc.is_visible_to(&(*nid).into())
++        Audience::Named(Box::new(doc))
 +    }
 +}
 diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src/service.rs
@@ -301,11 +317,20 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
 -                })
 +                && !*visible
 +                    .entry(*rid)
-+                    .or_insert_with(|| self.public.is_visible_to(&self.storage, *rid, remote))
++                    .or_insert_with(|| self.public.audience(&self.storage, *rid).includes(remote))
              {
                  continue;
              }
-@@ -2581,12 +2587,7 @@
+@@ -2563,6 +2569,8 @@
+         } else {
+             None
+         };
++        // Looked up for the first peer that needs it, and only once.
++        let mut audience = None;
+         // Choose peers we should relay this message to.
+         // 1. Don't relay to a peer who sent us this message.
+         // 2. Don't relay to the peer who signed this announcement.
+@@ -2581,12 +2589,9 @@
                      // Only relay this message if the peer is allowed to know about the
                      // repository. If we don't have the repository, return `false` because
                      // we can't determine if it's private or public.
@@ -315,7 +340,9 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
 -                        .flatten()
 -                        .map(|doc| doc.is_visible_to(&(*id).into()))
 -                        .unwrap_or(false)
-+                    self.public.is_visible_to(&self.storage, rid, id)
++                    audience
++                        .get_or_insert_with(|| self.public.audience(&self.storage, rid))
++                        .includes(id)
                  } else {
                      // Announcement doesn't concern a specific repository, let it through.
                      true
