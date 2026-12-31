@@ -326,7 +326,13 @@ in
           radicleKey
           meiliKey
         ];
-        environment.RUST_LOG = "info";
+        environment = {
+          RUST_LOG = "info";
+          # As for httpd: a full rescan fills gigabytes, which glibc keeps.
+          MALLOC_ARENA_MAX = "2";
+          MALLOC_MMAP_THRESHOLD_ = "131072";
+          MALLOC_TRIM_THRESHOLD_ = "131072";
+        };
         serviceConfig = {
           ExecStart = lib.getExe' httpd "radicle-search";
           EnvironmentFile = "${keysDir}/search.env";
