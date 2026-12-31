@@ -9,6 +9,11 @@
     hostName = "radicle.ghostrack.io";
   };
 
+  # Keep an incoming connection free for our CI node.
+  services.radicle.settings.node.reserved = [
+    "z6Mkjvsq7FPeavLpSq5x5Y2rnABokjgNdzJHUtV4FjBBH3BG"
+  ];
+
   services.ghostrack-monitor-node.enable = true;
 
   system.stateVersion = "26.11";

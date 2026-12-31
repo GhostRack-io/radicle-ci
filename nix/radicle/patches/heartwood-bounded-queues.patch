@@ -51,7 +51,7 @@ diff -ruN a/crates/radicle-node/src/reactor/transport.rs b/crates/radicle-node/s
 diff -ruN a/crates/radicle-node/src/reactor.rs b/crates/radicle-node/src/reactor.rs
 --- a/crates/radicle-node/src/reactor.rs
 +++ b/crates/radicle-node/src/reactor.rs
-@@ -103,7 +103,10 @@
+@@ -101,7 +101,10 @@
      ///
      /// Reactor can't instantiate the resource, like open a file or establish network connection.
      /// Reactor only can register already active resource for polling in the event loop.
@@ -63,7 +63,7 @@ diff -ruN a/crates/radicle-node/src/reactor.rs b/crates/radicle-node/src/reactor
  
      /// Unregister listener resource from the reactor poll and handover it to the [`ReactionHandler`] via
      /// [`ReactionHandler::handover_listener`].
-@@ -498,7 +501,8 @@
+@@ -496,7 +499,8 @@
                  let listener = self.listeners.entry(token).insert_entry(listener);
                  self.service.listener_registered(token, listener.get());
              }
@@ -76,7 +76,7 @@ diff -ruN a/crates/radicle-node/src/reactor.rs b/crates/radicle-node/src/reactor
 diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
 --- a/crates/radicle-node/src/wire.rs
 +++ b/crates/radicle-node/src/wire.rs
-@@ -523,7 +523,7 @@
+@@ -529,7 +529,7 @@
                      },
                  );
                  self.actions
@@ -85,9 +85,10 @@ diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
              }
              Err(err) => {
                  logger::establish_connection(&addr, &err);
-@@ -633,7 +633,9 @@
+@@ -650,8 +650,10 @@
+                 log::debug!(target: "wire", token=token.0; "Accepted inbound connection from {remote}..");
  
-                 self.inbound.insert(token);
+                 self.inbound.insert(token, inbound);
 -                self.actions
 -                    .push_back(reactor::Action::RegisterTransport(token, transport))
 +                self.actions.push_back(reactor::Action::RegisterTransport(
@@ -97,7 +98,7 @@ diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
              }
              Err(err) => {
                  log::error!(target: "wire", "Error listening for inbound connections: {err}");
-@@ -1135,10 +1137,22 @@
+@@ -1155,10 +1157,22 @@
                  }
              }
          }
@@ -124,7 +125,7 @@ diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
 diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src/service.rs
 --- a/crates/radicle-protocol/src/service.rs
 +++ b/crates/radicle-protocol/src/service.rs
-@@ -97,6 +97,10 @@
+@@ -99,6 +99,10 @@
  pub const MAX_LATENCIES: usize = 16;
  /// Maximum time difference between the local time, and an announcement timestamp.
  pub const MAX_TIME_DELTA: LocalDuration = LocalDuration::from_mins(60);
@@ -135,7 +136,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
  /// Maximum attempts to connect to a peer before we give up.
  pub const MAX_CONNECTION_ATTEMPTS: usize = 3;
  /// How far back from the present time should we request gossip messages when connecting to a peer,
-@@ -359,9 +363,9 @@
+@@ -371,9 +375,9 @@
      sessions: Sessions,
      /// Clock. Tells the time.
      clock: LocalTime,
@@ -147,7 +148,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
      /// Refs heard through relays before we could fetch from their announcer.
      deferred_refs: HashMap<NodeId, DeferredRefs>,
      /// I/O outbox.
-@@ -618,7 +622,7 @@
+@@ -656,7 +660,7 @@
              sessions,
              fetcher,
              filter: Filter::empty(),
@@ -156,7 +157,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
              deferred_refs: HashMap::new(),
              last_idle: LocalTime::default(),
              last_gossip: LocalTime::default(),
-@@ -1590,21 +1594,11 @@
+@@ -1649,21 +1653,11 @@
              }
          }
  
@@ -183,7 +184,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
          }
  
          // Discard announcement messages we've already seen; otherwise, update our last seen time.
-@@ -1942,7 +1936,7 @@
+@@ -2003,7 +1997,7 @@
                              return Ok(());
                          }
                      } else {
@@ -192,7 +193,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
                      }
                  }
              }
-@@ -2487,10 +2481,13 @@
+@@ -2554,10 +2548,13 @@
          self.last_timestamp
      }
  
@@ -207,7 +208,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
              .get(&AnnouncementSubject::from(&ann))
              .filter(|entry| entry.timestamp == ann.timestamp())
              .map(|entry| &entry.relayers);
-@@ -2505,9 +2502,10 @@
+@@ -2572,9 +2569,10 @@
          let relay_to = self
              .sessions
              .connected()
@@ -219,7 +220,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
                      .unwrap_or(true) // If there are no relayers we let it through.
              })
              .filter(|(id, _)| **id != announcer)
-@@ -2547,7 +2545,7 @@
+@@ -2614,7 +2612,7 @@
                  // Don't relay our own stored gossip messages.
                  continue;
              }
@@ -228,7 +229,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
          }
          Ok(())
      }
-@@ -3005,7 +3003,45 @@
+@@ -3127,7 +3125,45 @@
  #[derive(Debug)]
  struct AnnouncementRelayers {
      timestamp: Timestamp,
@@ -275,7 +276,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
  }
  
  /// The subject of an announcement, regardless of its version.
-@@ -3100,3 +3136,80 @@
+@@ -3222,3 +3258,80 @@
          &mut self.0
      }
  }

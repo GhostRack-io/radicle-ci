@@ -345,11 +345,10 @@ diff -ruN a/crates/radicle-fetch/src/state.rs b/crates/radicle-fetch/src/state.r
 diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 --- a/crates/radicle-node/src/tests.rs
 +++ b/crates/radicle-node/src/tests.rs
-@@ -1882,6 +1882,46 @@
-     );
+@@ -1948,6 +1948,46 @@
  }
  
-+#[test]
+ #[test]
 +fn long_history_blocks_repository() {
 +    let storage = arbitrary::nonempty_storage(1);
 +    let stored = *storage.repos.keys().next().unwrap();
@@ -389,13 +388,14 @@ diff -ruN a/crates/radicle-node/src/tests.rs b/crates/radicle-node/src/tests.rs
 +    assert_eq!(policy(&amy, &long), Some(false));
 +}
 +
- #[test]
++#[test]
  fn inventory_announce_interval() {
      let mut amy = amy_with_inventory_relay_interval();
+     let bob = Peer::bob();
 diff -ruN a/crates/radicle-node/src/wire.rs b/crates/radicle-node/src/wire.rs
 --- a/crates/radicle-node/src/wire.rs
 +++ b/crates/radicle-node/src/wire.rs
-@@ -414,7 +414,10 @@
+@@ -420,7 +420,10 @@
      fn worker_result(&mut self, task: TaskResult) {
          let nid = task.remote;
          let Some((fd, peer)) = self.peers.lookup_mut(&nid) else {
@@ -414,12 +414,12 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
  use crate::service::filter::Filter;
  pub use crate::service::message::{Message, ZeroBytes};
  pub use crate::service::session::{QueuedFetch, Session};
--use crate::worker::FetchError;
-+use crate::worker::{FetchError, fetch};
+-use crate::worker::{FetchError, FetchJob, FetchPurpose};
++use crate::worker::{FetchError, FetchJob, FetchPurpose, fetch};
  use radicle::node::events::{Event, Events};
  use radicle::node::{Config, NodeId};
  
-@@ -1140,6 +1140,13 @@
+@@ -1188,6 +1188,13 @@
          from: NodeId,
          result: Result<crate::worker::fetch::FetchResult, crate::worker::FetchError>,
      ) {
@@ -433,7 +433,7 @@ diff -ruN a/crates/radicle-protocol/src/service.rs b/crates/radicle-protocol/src
          let cmd = fetcher::state::command::Fetched { from, rid };
          let fetcher::service::FetchCompleted { event, subscribers } = self.fetcher.fetched(cmd);
  
-@@ -1234,6 +1241,24 @@
+@@ -1284,6 +1291,24 @@
          }
      }
  
