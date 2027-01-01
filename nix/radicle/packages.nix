@@ -5,10 +5,10 @@ let
   pins = import ./pins.nix;
   explorerRepo = pins.radicle-explorer-repo;
 
-  # The node and radicle-httpd need libgit2 2.0, and nixpkgs has 1.9. Their
-  # libgit2-sys crate carries a copy, which nixpkgs' cargo hook forbids for
-  # every package; this runs after the hook. Remove it, and the buildInputs
-  # that leave libgit2 out, once the locked nixpkgs has libgit2 2.0.
+  # The node, radicle-httpd and rad-artifact need libgit2 2.0, and nixpkgs has
+  # 1.9. Their libgit2-sys crate carries a copy, which nixpkgs' cargo hook
+  # forbids for every package; this runs after the hook. Remove it, and the
+  # buildInputs that leave libgit2 out, once the locked nixpkgs has libgit2 2.0.
   useBundledLibgit2 = ''
     export LIBGIT2_NO_VENDOR=0
   '';
@@ -134,6 +134,9 @@ in
       inherit (pins.radicle-artifact) seed hash;
       tag = "releases/${pins.radicle-artifact.version}";
     };
+    # aws-lc-rs, which it uses since 0.25.0, links the packaged AWS-LC.
+    buildInputs = [ final.aws-lc ];
+    preBuild = (old.preBuild or "") + useBundledLibgit2;
   });
 
   meilisearch = prev.meilisearch.overrideAttrs (old: {

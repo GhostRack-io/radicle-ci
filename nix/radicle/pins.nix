@@ -41,11 +41,11 @@
   };
 
   radicle-artifact = {
-    version = "0.23.3";
+    version = "0.25.0";
     # The seed nixpkgs names does not always answer.
     seed = "oak.radicle.garden";
-    hash = "sha256-FB2VxpKXd/ZG4Ffk0IOWEi0GaURTvLGqjIQ0ipsNT84=";
-    cargoHash = "sha256-Kk5yKuNOEf3gu7XNzsQJ54tsCExg2uRzmp8LcVDAn0E=";
+    hash = "sha256-791YRYrjfinkJyZO4OcplmX8WNAnKpRZw6g3HqbSVgU=";
+    cargoHash = "sha256-SHEKcSYEfHnfmfZshZXgAD6FhDrxHrBoqosE+n+8WBg=";
   };
 
   meilisearch = {
