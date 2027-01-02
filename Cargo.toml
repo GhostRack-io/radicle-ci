@@ -33,12 +33,12 @@ ghostrack-artifact-wire = { path = "crates/artifact-wire" }
 # The CLI's shared API types, for its flake reference checks.
 ghostrack-client-api = { git = "https://github.com/GhostRack-io/ghost-cli", rev = "36fe4b80d1b5ae4e249826ccc77c8c3eb9460eca" }
 ghostrack-ci-node-wire = { path = "crates/node-wire" }
-ghostrack-grant = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "87e67a94407f1432f78f11521605e637b9b405e2" }
-ghostrack-node-listener = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "87e67a94407f1432f78f11521605e637b9b405e2" }
-ghostrack-s3-signing = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "87e67a94407f1432f78f11521605e637b9b405e2" }
-ghostrack-sftp = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "87e67a94407f1432f78f11521605e637b9b405e2" }
-ghostrack-source-store = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "87e67a94407f1432f78f11521605e637b9b405e2" }
-ghostrack-unixfs = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "87e67a94407f1432f78f11521605e637b9b405e2" }
+ghostrack-grant = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "53757034f4e85b8f74197557c06df5ef7410891e" }
+ghostrack-node-listener = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "53757034f4e85b8f74197557c06df5ef7410891e" }
+ghostrack-s3-signing = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "53757034f4e85b8f74197557c06df5ef7410891e" }
+ghostrack-sftp = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "53757034f4e85b8f74197557c06df5ef7410891e" }
+ghostrack-source-store = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "53757034f4e85b8f74197557c06df5ef7410891e" }
+ghostrack-unixfs = { git = "https://github.com/GhostRack-io/lib-ghostrack", rev = "53757034f4e85b8f74197557c06df5ef7410891e" }
 # iroh-blobs' store and protocol. iroh 1.6.0 or later: GHSA-6c8f-xpqm-ff3v
 # (relay challenge entropy).
 iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs"] }

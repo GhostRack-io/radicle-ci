@@ -1916,7 +1916,7 @@ dependencies = [
 [[package]]
 name = "ghostrack-grant"
 version = "0.1.0"
-source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=87e67a94407f1432f78f11521605e637b9b405e2#87e67a94407f1432f78f11521605e637b9b405e2"
+source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=53757034f4e85b8f74197557c06df5ef7410891e#53757034f4e85b8f74197557c06df5ef7410891e"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
@@ -1926,7 +1926,7 @@ dependencies = [
 [[package]]
 name = "ghostrack-node-listener"
 version = "0.1.0"
-source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=87e67a94407f1432f78f11521605e637b9b405e2#87e67a94407f1432f78f11521605e637b9b405e2"
+source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=53757034f4e85b8f74197557c06df5ef7410891e#53757034f4e85b8f74197557c06df5ef7410891e"
 dependencies = [
  "anyhow",
  "axum",
@@ -1943,7 +1943,7 @@ dependencies = [
 [[package]]
 name = "ghostrack-s3-signing"
 version = "0.1.0"
-source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=87e67a94407f1432f78f11521605e637b9b405e2#87e67a94407f1432f78f11521605e637b9b405e2"
+source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=53757034f4e85b8f74197557c06df5ef7410891e#53757034f4e85b8f74197557c06df5ef7410891e"
 dependencies = [
  "chrono",
  "hmac 0.12.1",
@@ -1955,7 +1955,7 @@ dependencies = [
 [[package]]
 name = "ghostrack-sftp"
 version = "0.1.0"
-source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=87e67a94407f1432f78f11521605e637b9b405e2#87e67a94407f1432f78f11521605e637b9b405e2"
+source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=53757034f4e85b8f74197557c06df5ef7410891e#53757034f4e85b8f74197557c06df5ef7410891e"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1969,7 +1969,7 @@ dependencies = [
 [[package]]
 name = "ghostrack-source-store"
 version = "0.1.0"
-source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=87e67a94407f1432f78f11521605e637b9b405e2#87e67a94407f1432f78f11521605e637b9b405e2"
+source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=53757034f4e85b8f74197557c06df5ef7410891e#53757034f4e85b8f74197557c06df5ef7410891e"
 dependencies = [
  "anyhow",
  "axum",
@@ -1989,7 +1989,7 @@ dependencies = [
 [[package]]
 name = "ghostrack-unixfs"
 version = "0.1.0"
-source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=87e67a94407f1432f78f11521605e637b9b405e2#87e67a94407f1432f78f11521605e637b9b405e2"
+source = "git+https://github.com/GhostRack-io/lib-ghostrack?rev=53757034f4e85b8f74197557c06df5ef7410891e#53757034f4e85b8f74197557c06df5ef7410891e"
 dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
