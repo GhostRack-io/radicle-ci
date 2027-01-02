@@ -18,7 +18,7 @@
     # One crate per git repository names the repository's hash.
     outputHashes = {
       "ghostrack-client-api-0.1.0" = "sha256-URIlN/Zc/Pazh5HHCGpt+dg/AmqAoeHhozfu92x7+4M=";
-      "ghostrack-node-listener-0.1.0" = "sha256-ncWYRtE4zwynUBU8lgggX4G3Vn9g+7uL8naAXvG7xzU=";
+      "ghostrack-node-listener-0.1.0" = "sha256-8ZCzuiqm7EuoAvxKY/JWGb5SGYD30MqJrnTNDVjknfM=";
     };
   };
 }
